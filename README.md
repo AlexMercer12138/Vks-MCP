@@ -8,6 +8,22 @@
 pip install -r requirements.txt
 ```
 
+## 托管 vks CLI
+
+VksMcpServer 目前仅在 Windows x64 上自动托管 vks CLI。第一次启动 MCP
+服务器时会下载并安装 `tools/vks.exe`，后续启动会自动检查更新。VeriSim
+源码仓库虽然是私有仓库，但发布后的 CLI 文件由公开的 Vks-MCP Release
+提供，使用者不需要访问 VeriSim 仓库。
+
+需要禁用网络检查时，将 `VKS_AUTO_UPDATE` 设置为 `0`。如果 `VKS_PATH`
+指向不同于项目内 `tools/vks.exe` 的自定义可执行文件，则该文件视为外部安装，
+不会由 VksMcpServer 更新。更新失败或离线时，只要已有 CLI 仍然可用，MCP
+服务器就会继续使用旧版本；所有更新警告仅写入 stderr，不会干扰 MCP 的 stdio
+通信。
+
+下方客户端配置继续将 `VKS_PATH` 指向项目内的 `tools/vks.exe`，因此会使用上述
+自动托管流程。
+
 ## 生成配置
 
 运行以下命令自动生成当前路径的 MCP 配置（vks 路径指向 `tools/vks.exe`）：
