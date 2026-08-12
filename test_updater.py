@@ -172,18 +172,61 @@ class FakeClock:
 
 
 class ConcurrentDownloader:
-    def __init__(self, marker: str, binary: bytes, version: str) -> None:
+    def __init__(
+        self,
+        marker: str,
+        binary: bytes,
+        version: str,
+        second_attempted: object,
+    ) -> None:
         self.marker = Path(marker)
         self.binary = binary
         self.manifest = make_manifest(version, binary)
+        self.second_attempted = second_attempted
 
     def fetch_manifest(self) -> updater.Manifest:
         return self.manifest
 
     def download(self, manifest: updater.Manifest, destination: Path) -> None:
+        if not self.second_attempted.wait(timeout=5):
+            raise OSError("second updater did not attempt the held lock")
         with self.marker.open("ab") as marker_output:
             marker_output.write(b"download\n")
         destination.write_bytes(self.binary)
+
+
+class CoordinatedWindowsLock:
+    def __init__(
+        self,
+        directory: Path,
+        role: int,
+        lock_held: object,
+        second_attempted: object,
+        overlap_observed: object,
+    ) -> None:
+        self.delegate = updater.WindowsUpdateLock(directory)
+        self.role = role
+        self.lock_held = lock_held
+        self.second_attempted = second_attempted
+        self.overlap_observed = overlap_observed
+
+    def __enter__(self) -> "CoordinatedWindowsLock":
+        if self.role == 1:
+            if not self.lock_held.wait(timeout=5):
+                raise OSError("first updater did not acquire the lock")
+            self.overlap_observed.set()
+            self.second_attempted.set()
+        self.delegate.__enter__()
+        if self.role == 0:
+            self.lock_held.set()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        try:
+            self.delegate.__exit__(*args)
+        finally:
+            if self.role == 0:
+                self.lock_held.clear()
 
 
 def concurrent_version_runner(args: list[str], **options: object) -> object:
@@ -200,12 +243,35 @@ def concurrent_version_runner(args: list[str], **options: object) -> object:
 
 
 def concurrent_update_worker(
-    managed: str, marker: str, results: object
+    role: int,
+    managed: str,
+    marker: str,
+    ready: object,
+    start: object,
+    lock_held: object,
+    second_attempted: object,
+    overlap_observed: object,
+    results: object,
 ) -> None:
+    ready.set()
+    if not start.wait(timeout=5):
+        results.put("start-timeout")
+        return
     result = updater.CliUpdater(
-        downloader=ConcurrentDownloader(marker, b"concurrent release", "1.2.3"),
+        downloader=ConcurrentDownloader(
+            marker,
+            b"concurrent release",
+            "1.2.3",
+            second_attempted,
+        ),
         process_runner=concurrent_version_runner,
-        lock_factory=updater.WindowsUpdateLock,
+        lock_factory=lambda directory: CoordinatedWindowsLock(
+            directory,
+            role,
+            lock_held,
+            second_attempted,
+            overlap_observed,
+        ),
         replace=os.replace,
     ).ensure(Path(managed))
     results.put(result.state.value)
@@ -1106,7 +1172,9 @@ class CliUpdaterTests(unittest.TestCase):
                     FakeDownloader(
                         manifest,
                         release,
-                        fetch_error=ValueError("secret malformed manifest"),
+                        fetch_error=updater.UpdateError(
+                            "secret malformed manifest"
+                        ),
                     ),
                     ContentVersionRunner({original: "1.0.0"}),
                     os.replace,
@@ -1249,6 +1317,76 @@ class CliUpdaterTests(unittest.TestCase):
                 ["lock:enter", "probe:vks.exe", "fetch", "lock:exit"],
             )
 
+    def test_lock_exit_failure_uses_final_installed_cli_state(self) -> None:
+        release = b"new installed cli"
+        manifest = make_manifest("1.1.0", release)
+
+        for original, exit_error in [
+            (None, OSError("secret unlock failure")),
+            (b"old valid cli", updater.UpdateError("secret lock release failure")),
+        ]:
+            with self.subTest(
+                has_original=original is not None,
+                error=type(exit_error).__name__,
+            ):
+                versions: dict[bytes, object] = {release: "1.1.0"}
+                if original is not None:
+                    versions[original] = "1.0.0"
+                runner = ContentVersionRunner(versions)
+
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    managed = Path(temporary_directory) / "tools" / "vks.exe"
+                    managed.parent.mkdir()
+                    if original is not None:
+                        managed.write_bytes(original)
+
+                    result = updater.CliUpdater(
+                        downloader=FakeDownloader(manifest, release),
+                        process_runner=runner,
+                        lock_factory=RecordingLockFactory(
+                            [],
+                            on_exit=lambda error=exit_error: (_ for _ in ()).throw(
+                                error
+                            ),
+                        ),
+                        replace=os.replace,
+                    ).ensure(managed)
+
+                    self.assertEqual(result.state, updater.UpdateState.FALLBACK)
+                    self.assertEqual(result.executable, managed)
+                    self.assertEqual(managed.read_bytes(), release)
+                    self.assertEqual(Path(runner.calls[-1][0][0]), managed)
+                    self.assertEqual(len(runner.calls), 3)
+                    self.assertNotIn("secret", result.message)
+
+    def test_dependency_contract_errors_propagate_from_ensure(self) -> None:
+        release = b"release"
+        manifest = make_manifest("1.1.0", release)
+
+        for error in [
+            AssertionError("dependency assertion"),
+            TypeError("dependency contract"),
+        ]:
+            with self.subTest(error=type(error).__name__):
+                downloader = FakeDownloader(
+                    manifest, release, fetch_error=error
+                )
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    managed = Path(temporary_directory) / "tools" / "vks.exe"
+
+                    with self.assertRaises(type(error)):
+                        self._updater(
+                            downloader, ContentVersionRunner({})
+                        ).ensure(managed)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            managed = Path(temporary_directory) / "tools" / "vks.exe"
+            malformed_runner = lambda args, **options: object()
+            with self.assertRaises(AttributeError):
+                self._updater(
+                    FakeDownloader(manifest, release), malformed_runner
+                ).ensure(managed)
+
     def test_each_update_stage_fails_without_a_valid_original(self) -> None:
         release = b"new cli"
         manifest = make_manifest("1.1.0", release)
@@ -1262,7 +1400,7 @@ class CliUpdaterTests(unittest.TestCase):
                 FakeDownloader(
                     manifest,
                     release,
-                    fetch_error=ValueError("secret manifest failure"),
+                    fetch_error=updater.UpdateError("secret manifest failure"),
                 ),
                 ContentVersionRunner({release: "1.1.0"}),
                 os.replace,
@@ -1364,6 +1502,7 @@ class CliUpdaterTests(unittest.TestCase):
 
         def observe_replace(source: Path, destination: Path) -> None:
             replace_calls.append((source, destination, source.read_bytes()))
+            os.replace(source, destination)
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             managed = Path(temporary_directory) / "tools" / "vks.exe"
@@ -1376,7 +1515,7 @@ class CliUpdaterTests(unittest.TestCase):
             ).ensure(managed)
 
             self.assertEqual(result.state, updater.UpdateState.UPDATED)
-            self.assertEqual(managed.read_bytes(), original)
+            self.assertEqual(managed.read_bytes(), release)
             self.assertEqual(len(replace_calls), 1)
             source, destination, staged_bytes = replace_calls[0]
             self.assertEqual(source.parent, managed.parent)
@@ -1481,17 +1620,34 @@ class WindowsUpdateLockTests(unittest.TestCase):
             directory = Path(temporary_directory)
             managed = directory / "tools" / "vks.exe"
             marker = directory / "downloads.txt"
+            ready = [context.Event(), context.Event()]
+            start = context.Event()
+            lock_held = context.Event()
+            second_attempted = context.Event()
+            overlap_observed = context.Event()
             results = context.Queue()
             processes = [
                 context.Process(
                     target=concurrent_update_worker,
-                    args=(str(managed), str(marker), results),
+                    args=(
+                        role,
+                        str(managed),
+                        str(marker),
+                        ready[role],
+                        start,
+                        lock_held,
+                        second_attempted,
+                        overlap_observed,
+                        results,
+                    ),
                 )
-                for _ in range(2)
+                for role in range(2)
             ]
 
             for process in processes:
                 process.start()
+            self.assertTrue(all(event.wait(timeout=5) for event in ready))
+            start.set()
             for process in processes:
                 process.join(timeout=15)
 
@@ -1499,6 +1655,8 @@ class WindowsUpdateLockTests(unittest.TestCase):
             self.assertEqual([process.exitcode for process in processes], [0, 0])
             states = sorted(results.get(timeout=2) for _ in range(2))
             self.assertEqual(states, ["current", "updated"])
+            self.assertTrue(second_attempted.is_set())
+            self.assertTrue(overlap_observed.is_set())
             self.assertEqual(marker.read_bytes(), b"download\n")
             self.assertEqual(managed.read_bytes(), b"concurrent release")
             self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])

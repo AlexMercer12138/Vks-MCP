@@ -305,11 +305,9 @@ class CliUpdater:
         managed_path = Path(managed_path)
         staged_path: Path | None = None
         original_version: tuple[int, int, int] | None = None
-        lock_acquired = False
         try:
             managed_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock_factory(managed_path.parent):
-                lock_acquired = True
                 try:
                     original_version = self._probe(managed_path)
                     manifest = self._downloader.fetch_manifest()
@@ -338,10 +336,8 @@ class CliUpdater:
                             staged_path.unlink(missing_ok=True)
                         except OSError:
                             pass
-        except Exception:
-            if not lock_acquired:
-                original_version = self._probe(managed_path)
-            if original_version is not None:
+        except (UpdateError, OSError):
+            if self._probe(managed_path) is not None:
                 return UpdateResult(
                     UpdateState.FALLBACK,
                     managed_path,
@@ -363,18 +359,21 @@ class CliUpdater:
                 encoding="utf-8",
                 errors="replace",
             )
-            if result.returncode != 0:
-                return None
-            stdout = result.stdout
-            if not isinstance(stdout, str):
-                return None
-            version = stdout.removesuffix("\n")
-            if stdout not in (version, f"{version}\n"):
-                return None
-            if _VERSION_PATTERN.fullmatch(version) is None:
-                return None
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        stdout = result.stdout
+        if not isinstance(stdout, str):
+            return None
+        version = stdout.removesuffix("\n")
+        if stdout not in (version, f"{version}\n"):
+            return None
+        if _VERSION_PATTERN.fullmatch(version) is None:
+            return None
+        try:
             return parse_version(version)
-        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        except ValueError:
             return None
 
 
