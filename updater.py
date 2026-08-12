@@ -5,13 +5,23 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import os
 import re
+import subprocess
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, Callable
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 
 EXPECTED_ASSET = "vks-win-x64.exe"
@@ -32,10 +42,30 @@ _VERSION_PATTERN = re.compile(
 )
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_FIELDS = {"schemaVersion", "version", "asset", "size", "sha256"}
+_DEFAULT_DEPENDENCY = object()
 
 
 class UpdateError(RuntimeError):
     """A safely reportable managed CLI download failure."""
+
+
+class UpdateState(Enum):
+    SKIPPED = "skipped"
+    CURRENT = "current"
+    UPDATED = "updated"
+    FALLBACK = "fallback"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    state: UpdateState
+    executable: Path | None
+    message: str = ""
+
+    @property
+    def can_start(self) -> bool:
+        return self.state is not UpdateState.FAILED
 
 
 @dataclass(frozen=True)
@@ -174,6 +204,178 @@ class UrlDownloader:
             if type(written) is not int or not 0 < written <= remaining:
                 raise UpdateError("release destination returned an invalid write count")
             offset += written
+
+
+class WindowsUpdateLock:
+    """Serialize managed CLI updates with a Windows byte-range lock."""
+
+    def __init__(
+        self,
+        directory: Path,
+        *,
+        timeout: float = 10.0,
+        poll_interval: float = 0.05,
+        msvcrt_module: object = _DEFAULT_DEPENDENCY,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._path = Path(directory) / ".vks-update.lock"
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+        self._msvcrt = _msvcrt if msvcrt_module is _DEFAULT_DEPENDENCY else msvcrt_module
+        self._monotonic = monotonic
+        self._sleep = sleep
+        self._file: BinaryIO | None = None
+        self._acquired = False
+
+    def __enter__(self) -> "WindowsUpdateLock":
+        if self._msvcrt is None:
+            return self
+
+        try:
+            self._file = self._path.open("a+b")
+            self._file.seek(0, os.SEEK_END)
+            if self._file.tell() == 0:
+                self._file.write(b"\0")
+                self._file.flush()
+
+            deadline = self._monotonic() + self._timeout
+            while True:
+                try:
+                    self._file.seek(0)
+                    self._msvcrt.locking(
+                        self._file.fileno(), self._msvcrt.LK_NBLCK, 1
+                    )
+                    self._acquired = True
+                    return self
+                except OSError:
+                    now = self._monotonic()
+                    if now >= deadline:
+                        raise UpdateError("timed out waiting for the CLI update lock")
+                    self._sleep(min(self._poll_interval, deadline - now))
+        except Exception:
+            self._close()
+            raise
+
+    def __exit__(self, *args: object) -> None:
+        try:
+            if self._acquired and self._file is not None:
+                self._file.seek(0)
+                self._msvcrt.locking(
+                    self._file.fileno(), self._msvcrt.LK_UNLCK, 1
+                )
+        finally:
+            self._close()
+
+    def _close(self) -> None:
+        self._acquired = False
+        if self._file is not None:
+            try:
+                self._file.close()
+            finally:
+                self._file = None
+
+
+class CliUpdater:
+    """Coordinate validation and atomic installation of the managed CLI."""
+
+    def __init__(
+        self,
+        *,
+        downloader: object,
+        process_runner: Callable[..., object],
+        lock_factory: Callable[[Path], object],
+        replace: Callable[[Path, Path], None],
+    ) -> None:
+        self._downloader = downloader
+        self._process_runner = process_runner
+        self._lock_factory = lock_factory
+        self._replace = replace
+
+    @classmethod
+    def production(cls) -> "CliUpdater":
+        return cls(
+            downloader=UrlDownloader(),
+            process_runner=subprocess.run,
+            lock_factory=WindowsUpdateLock,
+            replace=os.replace,
+        )
+
+    def ensure(self, managed_path: Path) -> UpdateResult:
+        managed_path = Path(managed_path)
+        staged_path: Path | None = None
+        original_version: tuple[int, int, int] | None = None
+        lock_acquired = False
+        try:
+            managed_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock_factory(managed_path.parent):
+                lock_acquired = True
+                try:
+                    original_version = self._probe(managed_path)
+                    manifest = self._downloader.fetch_manifest()
+                    if (
+                        original_version is not None
+                        and manifest.version_tuple <= original_version
+                    ):
+                        return UpdateResult(UpdateState.CURRENT, managed_path)
+
+                    descriptor, staged_name = tempfile.mkstemp(
+                        prefix=".vks.", suffix=".tmp", dir=managed_path.parent
+                    )
+                    os.close(descriptor)
+                    staged_path = Path(staged_name)
+                    self._downloader.download(manifest, staged_path)
+                    if self._probe(staged_path) != manifest.version_tuple:
+                        raise UpdateError(
+                            "downloaded CLI version does not match release"
+                        )
+
+                    self._replace(staged_path, managed_path)
+                    return UpdateResult(UpdateState.UPDATED, managed_path)
+                finally:
+                    if staged_path is not None:
+                        try:
+                            staged_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        except Exception:
+            if not lock_acquired:
+                original_version = self._probe(managed_path)
+            if original_version is not None:
+                return UpdateResult(
+                    UpdateState.FALLBACK,
+                    managed_path,
+                    "CLI update failed; continuing with the installed version",
+                )
+            return UpdateResult(
+                UpdateState.FAILED,
+                None,
+                "CLI update failed and no usable installed version is available",
+            )
+
+    def _probe(self, executable: Path) -> tuple[int, int, int] | None:
+        try:
+            result = self._process_runner(
+                [str(executable), "-V"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if result.returncode != 0:
+                return None
+            stdout = result.stdout
+            if not isinstance(stdout, str):
+                return None
+            version = stdout.removesuffix("\n")
+            if stdout not in (version, f"{version}\n"):
+                return None
+            if _VERSION_PATTERN.fullmatch(version) is None:
+                return None
+            return parse_version(version)
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            return None
 
 
 def _object_from_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
