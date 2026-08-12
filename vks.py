@@ -8,17 +8,37 @@ import subprocess
 from pathlib import Path
 
 
+def managed_vks_path() -> Path:
+    """Return the repository-owned CLI location."""
+    return Path(__file__).resolve().parent / "tools" / "vks.exe"
+
+
+def _expanded_path(value: str) -> Path:
+    expanded = os.path.expandvars(os.path.expanduser(value))
+    return Path(expanded).resolve()
+
+
 def find_vks() -> str:
     """Locate the vks executable.
 
     Search order:
     1. ``VKS_PATH`` environment variable
-    2. ``PATH``
-    3. Project build outputs (publish / bin)
+    2. Managed ``tools/vks.exe``
+    3. ``PATH``
+    4. Project build outputs (publish / bin)
     """
-    env_path = os.environ.get("VKS_PATH")
-    if env_path and Path(env_path).is_file():
-        return env_path
+    if "VKS_PATH" in os.environ:
+        env_path = _expanded_path(os.environ["VKS_PATH"])
+        if env_path.is_file():
+            return str(env_path)
+        raise FileNotFoundError(
+            "VKS_PATH is set but does not point to a file; "
+            "set it to a valid vks executable"
+        )
+
+    managed_path = managed_vks_path()
+    if managed_path.is_file():
+        return str(managed_path)
 
     found = shutil.which("vks") or shutil.which("vks.exe")
     if found:
@@ -36,7 +56,8 @@ def find_vks() -> str:
             return str(c)
 
     raise FileNotFoundError(
-        "vks.exe not found. Set VKS_PATH env var or ensure vks is in PATH."
+        "vks.exe not found. Set VKS_PATH, install the managed CLI, or ensure "
+        "vks is in PATH."
     )
 
 

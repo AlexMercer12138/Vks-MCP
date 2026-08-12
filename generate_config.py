@@ -45,12 +45,6 @@ def generate_config(project_dir: Path | None = None) -> dict:
             f"Warning: server.py not found at {server_path}",
             file=sys.stderr,
         )
-    if not vks_path.is_file():
-        print(
-            f"Warning: vks.exe not found at {vks_path}",
-            file=sys.stderr,
-        )
-
     config: dict = {
         "mcpServers": {
             "vks": {

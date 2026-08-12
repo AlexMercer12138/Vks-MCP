@@ -18,6 +18,8 @@ from enum import Enum
 from pathlib import Path
 from typing import BinaryIO, Callable
 
+import vks
+
 try:
     import msvcrt as _msvcrt
 except ImportError:
@@ -350,31 +352,109 @@ class CliUpdater:
             )
 
     def _probe(self, executable: Path) -> tuple[int, int, int] | None:
-        try:
-            result = self._process_runner(
-                [str(executable), "-V"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                encoding="utf-8",
-                errors="replace",
+        return _probe_version(executable, self._process_runner)
+
+
+def _probe_version(
+    executable: Path, process_runner: Callable[..., object]
+) -> tuple[int, int, int] | None:
+    try:
+        result = process_runner(
+            [str(executable), "-V"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    stdout = result.stdout
+    if not isinstance(stdout, str):
+        return None
+    version = stdout.removesuffix("\n")
+    if stdout not in (version, f"{version}\n"):
+        return None
+    if _VERSION_PATTERN.fullmatch(version) is None:
+        return None
+    try:
+        return parse_version(version)
+    except ValueError:
+        return None
+
+
+def _probe_cli(executable: Path) -> bool:
+    """Return whether an executable responds with a valid vks version."""
+    return _probe_version(executable, subprocess.run) is not None
+
+
+def _expanded_path(value: str) -> Path:
+    return Path(os.path.expandvars(os.path.expanduser(value))).resolve()
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left.resolve())) == os.path.normcase(
+        str(right.resolve())
+    )
+
+
+def _unavailable_result(message: str) -> UpdateResult:
+    return UpdateResult(UpdateState.FAILED, None, message)
+
+
+def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
+    """Apply startup policy for the repository-managed Windows CLI."""
+    managed_path = vks.managed_vks_path().resolve()
+    configured_path = os.environ.get("VKS_PATH")
+    if configured_path is not None:
+        external_path = _expanded_path(configured_path)
+        if not _same_path(external_path, managed_path):
+            if external_path.is_file():
+                return UpdateResult(UpdateState.SKIPPED, external_path)
+            return _unavailable_result(
+                "Configured VKS_PATH does not point to a usable CLI"
             )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode != 0:
-            return None
-        stdout = result.stdout
-        if not isinstance(stdout, str):
-            return None
-        version = stdout.removesuffix("\n")
-        if stdout not in (version, f"{version}\n"):
-            return None
-        if _VERSION_PATTERN.fullmatch(version) is None:
-            return None
+
+    effective_platform = os.name if platform_name is None else platform_name
+    if os.environ.get("VKS_AUTO_UPDATE") == "0":
+        if _probe_cli(managed_path):
+            return UpdateResult(UpdateState.SKIPPED, managed_path)
+        return _unavailable_result(
+            "CLI auto-update is disabled and no usable managed CLI is available"
+        )
+
+    if effective_platform != "nt":
+        if _probe_cli(managed_path):
+            return UpdateResult(
+                UpdateState.SKIPPED,
+                managed_path,
+                "Managed CLI updates are only available on Windows",
+            )
+        return _unavailable_result(
+            "Managed CLI updates are only available on Windows and no usable "
+            "managed CLI is available"
+        )
+
+    try:
+        return CliUpdater.production().ensure(managed_path)
+    except Exception:  # Startup must remain safe around programming failures.
         try:
-            return parse_version(version)
-        except ValueError:
-            return None
+            usable = _probe_cli(managed_path)
+        except Exception:
+            usable = False
+        if usable:
+            return UpdateResult(
+                UpdateState.FALLBACK,
+                managed_path,
+                "CLI update encountered an internal error; continuing with the "
+                "installed version",
+            )
+        return _unavailable_result(
+            "CLI update encountered an internal error and no usable installed "
+            "version is available"
+        )
 
 
 def _object_from_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:

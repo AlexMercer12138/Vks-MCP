@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcp.server.fastmcp import FastMCP
 
 import simulators
+import updater
 import vks
 
 mcp = FastMCP("vks-verilog")
@@ -351,6 +352,11 @@ def verilator_lint(
 #  Entry point
 # --------------------------------------------------------------------------- #
 def main() -> None:
+    result = updater.ensure_managed_cli()
+    if result.message:
+        print(result.message, file=sys.stderr)
+    if not result.can_start:
+        raise SystemExit(1)
     mcp.run()
 
 

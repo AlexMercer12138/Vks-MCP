@@ -1,8 +1,12 @@
 import inspect
+import io
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 import server
+import updater
 
 
 class VksSimulateToolTests(unittest.TestCase):
@@ -37,6 +41,106 @@ class VksSimulateToolTests(unittest.TestCase):
 
         self.assertIn("display output", output)
         self.assertNotIn(" -t ", output)
+
+
+class ServerStartupTests(unittest.TestCase):
+    def test_main_updates_once_before_starting_mcp(self) -> None:
+        events: list[str] = []
+        result = updater.UpdateResult(
+            updater.UpdateState.CURRENT, Path("tools/vks.exe")
+        )
+        with (
+            patch.object(
+                server.updater,
+                "ensure_managed_cli",
+                side_effect=lambda: events.append("update") or result,
+            ) as ensure,
+            patch.object(server.mcp, "run", side_effect=lambda: events.append("mcp")),
+        ):
+            server.main()
+
+        self.assertEqual(events, ["update", "mcp"])
+        ensure.assert_called_once_with()
+
+    def test_current_result_is_silent(self) -> None:
+        result = updater.UpdateResult(
+            updater.UpdateState.CURRENT, Path("tools/vks.exe")
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(server.updater, "ensure_managed_cli", return_value=result),
+            patch.object(server.mcp, "run"),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            server.main()
+
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_nonempty_startup_messages_use_only_stderr(self) -> None:
+        for state in (
+            updater.UpdateState.UPDATED,
+            updater.UpdateState.FALLBACK,
+            updater.UpdateState.SKIPPED,
+        ):
+            with self.subTest(state=state):
+                result = updater.UpdateResult(
+                    state, Path("tools/vks.exe"), f"{state.value} message"
+                )
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with (
+                    patch.object(
+                        server.updater, "ensure_managed_cli", return_value=result
+                    ),
+                    patch.object(server.mcp, "run") as run,
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    server.main()
+
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(stderr.getvalue(), f"{state.value} message\n")
+                run.assert_called_once_with()
+
+    def test_empty_skipped_message_is_silent(self) -> None:
+        result = updater.UpdateResult(
+            updater.UpdateState.SKIPPED, Path("external.exe")
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(server.updater, "ensure_managed_cli", return_value=result),
+            patch.object(server.mcp, "run"),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            server.main()
+
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_failed_update_exits_before_mcp_without_stdout(self) -> None:
+        result = updater.UpdateResult(
+            updater.UpdateState.FAILED, None, "No usable vks CLI is available"
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(server.updater, "ensure_managed_cli", return_value=result),
+            patch.object(server.mcp, "run") as run,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            with self.assertRaisesRegex(SystemExit, "1") as raised:
+                server.main()
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "No usable vks CLI is available\n")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,356 @@
+import io
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import updater
+import vks
+
+
+class VksDiscoveryTests(unittest.TestCase):
+    def test_managed_vks_path_is_repository_tools_executable(self) -> None:
+        self.assertEqual(
+            vks.managed_vks_path(),
+            Path(vks.__file__).resolve().parent / "tools" / "vks.exe",
+        )
+
+    def test_explicit_path_expands_environment_and_user_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            executable = Path(temporary_directory) / "bin" / "vks.exe"
+            executable.parent.mkdir()
+            executable.touch()
+            environment = {
+                "VKS_ROOT": temporary_directory,
+                "VKS_PATH": "$VKS_ROOT/bin/../bin/vks.exe",
+            }
+
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(vks.find_vks(), str(executable.resolve()))
+
+    def test_explicit_path_expands_home_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            executable = Path(temporary_directory) / "vks.exe"
+            executable.touch()
+            environment = {"HOME": temporary_directory, "VKS_PATH": "~/vks.exe"}
+
+            with patch.dict(os.environ, environment, clear=True):
+                self.assertEqual(vks.find_vks(), str(executable.resolve()))
+
+    def test_explicit_missing_path_never_falls_through(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            managed = root / "tools" / "vks.exe"
+            managed.parent.mkdir()
+            managed.touch()
+            missing = root / "missing.exe"
+
+            with (
+                patch.dict(os.environ, {"VKS_PATH": str(missing)}, clear=True),
+                patch.object(vks, "managed_vks_path", return_value=managed),
+                patch.object(vks.shutil, "which", return_value="path-vks.exe") as which,
+            ):
+                with self.assertRaisesRegex(
+                    FileNotFoundError, "VKS_PATH.*does not point to a file"
+                ):
+                    vks.find_vks()
+
+            which.assert_not_called()
+
+    def test_explicit_directory_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch.dict(
+                os.environ, {"VKS_PATH": temporary_directory}, clear=True
+            ):
+                with self.assertRaisesRegex(
+                    FileNotFoundError, "VKS_PATH.*does not point to a file"
+                ):
+                    vks.find_vks()
+
+    def test_managed_executable_precedes_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            managed = Path(temporary_directory) / "tools" / "vks.exe"
+            managed.parent.mkdir()
+            managed.touch()
+
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(vks, "managed_vks_path", return_value=managed),
+                patch.object(vks.shutil, "which", return_value="path-vks.exe") as which,
+            ):
+                self.assertEqual(vks.find_vks(), str(managed))
+
+            which.assert_not_called()
+
+    def test_path_checks_vks_before_vks_exe(self) -> None:
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                vks, "managed_vks_path", return_value=Path("missing-managed.exe")
+            ),
+            patch.object(vks.shutil, "which", return_value="path-vks") as which,
+        ):
+            self.assertEqual(vks.find_vks(), "path-vks")
+
+        which.assert_called_once_with("vks")
+
+    def test_path_falls_back_to_vks_exe(self) -> None:
+        def find_on_path(name: str) -> str | None:
+            return "path-vks.exe" if name == "vks.exe" else None
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                vks, "managed_vks_path", return_value=Path("missing-managed.exe")
+            ),
+            patch.object(vks.shutil, "which", side_effect=find_on_path) as which,
+        ):
+            self.assertEqual(vks.find_vks(), "path-vks.exe")
+
+        self.assertEqual([call.args for call in which.call_args_list], [("vks",), ("vks.exe",)])
+
+    def test_legacy_development_candidate_is_retained(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            module_directory = root / "mcp"
+            module_directory.mkdir()
+            legacy = root / "publish" / "vks-win-x64" / "vks.exe"
+            legacy.parent.mkdir(parents=True)
+            legacy.touch()
+
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(vks, "__file__", str(module_directory / "vks.py")),
+                patch.object(vks.shutil, "which", return_value=None),
+            ):
+                self.assertEqual(vks.find_vks(), str(legacy))
+
+
+class ManagedCliStartupPolicyTests(unittest.TestCase):
+    def _ensure(
+        self,
+        managed: Path,
+        environment: dict[str, str],
+        *,
+        platform_name: str,
+        usable: bool = False,
+        production: object | None = None,
+    ) -> tuple[updater.UpdateResult, Mock, Mock]:
+        production_factory = Mock(return_value=production)
+        probe = Mock(return_value=usable)
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(updater.CliUpdater, "production", production_factory),
+            patch("updater._probe_cli", probe, create=True),
+        ):
+            result = updater.ensure_managed_cli(platform_name=platform_name)
+        return result, production_factory, probe
+
+    def test_unset_vks_path_delegates_once_on_windows(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        expected = updater.UpdateResult(updater.UpdateState.CURRENT, managed)
+        instance = Mock()
+        instance.ensure.return_value = expected
+
+        result, production, probe = self._ensure(
+            managed, {}, platform_name="nt", production=instance
+        )
+
+        self.assertEqual(result, expected)
+        production.assert_called_once_with()
+        instance.ensure.assert_called_once_with(managed)
+        probe.assert_not_called()
+
+    def test_equivalent_managed_vks_path_enables_updates(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        alternate_spelling = managed.parent / ".." / "tools" / "vks.exe"
+        expected = updater.UpdateResult(updater.UpdateState.CURRENT, managed)
+        instance = Mock()
+        instance.ensure.return_value = expected
+
+        result, production, _ = self._ensure(
+            managed,
+            {"VKS_PATH": str(alternate_spelling), "VKS_AUTO_UPDATE": "1"},
+            platform_name="nt",
+            production=instance,
+        )
+
+        self.assertEqual(result, expected)
+        production.assert_called_once_with()
+        instance.ensure.assert_called_once_with(managed)
+
+    def test_expanded_managed_vks_path_enables_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            managed = Path(temporary_directory) / "tools" / "vks.exe"
+            expected = updater.UpdateResult(updater.UpdateState.CURRENT, managed)
+            instance = Mock()
+            instance.ensure.return_value = expected
+
+            result, production, _ = self._ensure(
+                managed,
+                {
+                    "VKS_ROOT": temporary_directory,
+                    "VKS_PATH": "$VKS_ROOT/tools/vks.exe",
+                },
+                platform_name="nt",
+                production=instance,
+            )
+
+        self.assertEqual(result, expected)
+        production.assert_called_once_with()
+        instance.ensure.assert_called_once_with(managed)
+
+    def test_custom_vks_path_skips_managed_network_update(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            external = Path(temporary_directory) / "external.exe"
+            external.touch()
+            managed = Path(temporary_directory) / "tools" / "vks.exe"
+
+            result, production, probe = self._ensure(
+                managed,
+                {"VKS_PATH": str(external)},
+                platform_name="nt",
+            )
+
+        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+        self.assertEqual(result.executable, external.resolve())
+        production.assert_not_called()
+        probe.assert_not_called()
+
+    def test_missing_custom_vks_path_fails_without_network(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            missing = Path(temporary_directory) / "missing.exe"
+            managed = Path(temporary_directory) / "tools" / "vks.exe"
+
+            result, production, probe = self._ensure(
+                managed,
+                {"VKS_PATH": str(missing)},
+                platform_name="nt",
+            )
+
+        self.assertEqual(result.state, updater.UpdateState.FAILED)
+        self.assertIsNone(result.executable)
+        self.assertNotIn(str(missing), result.message)
+        production.assert_not_called()
+        probe.assert_not_called()
+
+    def test_exact_zero_disables_network_with_usable_managed_cli(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+
+        result, production, probe = self._ensure(
+            managed,
+            {"VKS_AUTO_UPDATE": "0"},
+            platform_name="nt",
+            usable=True,
+        )
+
+        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+        self.assertEqual(result.executable, managed)
+        production.assert_not_called()
+        probe.assert_called_once_with(managed)
+
+    def test_exact_zero_fails_without_usable_managed_cli(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+
+        result, production, probe = self._ensure(
+            managed,
+            {"VKS_AUTO_UPDATE": "0"},
+            platform_name="nt",
+            usable=False,
+        )
+
+        self.assertEqual(result.state, updater.UpdateState.FAILED)
+        self.assertIsNone(result.executable)
+        production.assert_not_called()
+        probe.assert_called_once_with(managed)
+
+    def test_values_other_than_exact_zero_leave_updates_enabled(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        expected = updater.UpdateResult(updater.UpdateState.CURRENT, managed)
+        instance = Mock()
+        instance.ensure.return_value = expected
+
+        result, production, probe = self._ensure(
+            managed,
+            {"VKS_AUTO_UPDATE": "00"},
+            platform_name="nt",
+            production=instance,
+        )
+
+        self.assertEqual(result, expected)
+        production.assert_called_once_with()
+        probe.assert_not_called()
+
+    def test_non_windows_skips_when_managed_cli_is_usable(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+
+        result, production, probe = self._ensure(
+            managed, {}, platform_name="posix", usable=True
+        )
+
+        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+        self.assertEqual(result.executable, managed)
+        production.assert_not_called()
+        probe.assert_called_once_with(managed)
+
+    def test_non_windows_fails_when_managed_cli_is_not_usable(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+
+        result, production, probe = self._ensure(
+            managed, {}, platform_name="posix", usable=False
+        )
+
+        self.assertEqual(result.state, updater.UpdateState.FAILED)
+        self.assertIsNone(result.executable)
+        production.assert_not_called()
+        probe.assert_called_once_with(managed)
+
+    def test_unexpected_updater_error_uses_fresh_probe_and_sanitized_fallback(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        instance = Mock()
+        instance.ensure.side_effect = RuntimeError("secret updater detail")
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result, production, probe = self._ensure(
+                managed,
+                {},
+                platform_name="nt",
+                usable=True,
+                production=instance,
+            )
+
+        self.assertEqual(result.state, updater.UpdateState.FALLBACK)
+        self.assertEqual(result.executable, managed)
+        self.assertNotIn("secret updater detail", result.message)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        production.assert_called_once_with()
+        probe.assert_called_once_with(managed)
+
+    def test_unexpected_updater_error_fails_when_fresh_probe_is_invalid(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        instance = Mock()
+        instance.ensure.side_effect = RuntimeError("secret updater detail")
+
+        result, _, probe = self._ensure(
+            managed,
+            {},
+            platform_name="nt",
+            usable=False,
+            production=instance,
+        )
+
+        self.assertEqual(result.state, updater.UpdateState.FAILED)
+        self.assertIsNone(result.executable)
+        self.assertNotIn("secret updater detail", result.message)
+        probe.assert_called_once_with(managed)
+
+
+if __name__ == "__main__":
+    unittest.main()
