@@ -10,6 +10,8 @@ from dataclasses import dataclass
 EXPECTED_ASSET = "vks-win-x64.exe"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
+# .NET assembly versions reserve 65535, so every numeric component tops out here.
+MAX_VERSION_COMPONENT = 65534
 
 _VERSION_PATTERN = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -44,7 +46,16 @@ def parse_version(value: str) -> tuple[int, int, int]:
     match = _VERSION_PATTERN.fullmatch(value.strip())
     if match is None:
         raise ValueError("version must contain exactly three numeric components")
-    return tuple(int(component) for component in match.groups())
+
+    components = match.groups()
+    maximum = str(MAX_VERSION_COMPONENT)
+    if any(
+        len(component) > len(maximum)
+        or (len(component) == len(maximum) and component > maximum)
+        for component in components
+    ):
+        raise ValueError(f"version components must not exceed {MAX_VERSION_COMPONENT}")
+    return tuple(int(component) for component in components)
 
 
 def parse_manifest(raw: bytes) -> Manifest:
@@ -54,9 +65,12 @@ def parse_manifest(raw: bytes) -> Manifest:
     if len(raw) > MAX_MANIFEST_BYTES:
         raise ValueError("manifest is too large")
 
-    document = json.loads(
-        raw.decode("utf-8"), object_pairs_hook=_object_from_unique_pairs
-    )
+    try:
+        document = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_object_from_unique_pairs
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("manifest is not valid UTF-8 JSON") from exc
     if not isinstance(document, dict):
         raise ValueError("manifest must be a JSON object")
     if set(document) != _MANIFEST_FIELDS:

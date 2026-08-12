@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import updater
 
@@ -23,6 +24,7 @@ class VersionAndManifestTests(unittest.TestCase):
             "0.0.0": (0, 0, 0),
             "1.2.3": (1, 2, 3),
             "10.20.300": (10, 20, 300),
+            "65534.65534.65534": (65534, 65534, 65534),
             " 1.2.3\n": (1, 2, 3),
         }
 
@@ -44,9 +46,17 @@ class VersionAndManifestTests(unittest.TestCase):
             "1.2.03",
             "+1.2.3",
             "1.-2.3",
+            "65535.0.0",
+            f"{'9' * 10_000}.0.0",
         ]
 
         for value in rejected:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    updater.parse_version(value)
+
+    def test_parse_version_rejects_non_string_values(self) -> None:
+        for value in [None, True, 1, 1.0, b"1.2.3", [], {}]:
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     updater.parse_version(value)
@@ -71,13 +81,49 @@ class VersionAndManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             updater.parse_manifest(b" " * (updater.MAX_MANIFEST_BYTES + 1))
 
+    def test_parse_manifest_accepts_document_at_size_limit(self) -> None:
+        raw = self._encode_manifest()
+        raw += b" " * (updater.MAX_MANIFEST_BYTES - len(raw))
+
+        self.assertEqual(len(raw), updater.MAX_MANIFEST_BYTES)
+        self.assertEqual(updater.parse_manifest(raw).version, "1.2.3")
+
+    def test_parse_manifest_rejects_non_bytes_values(self) -> None:
+        for value in [None, "{}", bytearray(b"{}"), memoryview(b"{}")]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    updater.parse_manifest(value)
+
     def test_parse_manifest_rejects_invalid_utf8(self) -> None:
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as context:
             updater.parse_manifest(b"\xff")
 
+        self.assertIs(type(context.exception), ValueError)
+
     def test_parse_manifest_rejects_invalid_json(self) -> None:
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as context:
             updater.parse_manifest(b"{")
+
+        self.assertIs(type(context.exception), ValueError)
+
+    def test_parse_manifest_rejects_deeply_nested_document_as_value_error(self) -> None:
+        raw = (b"[" * 2_000) + b"0" + (b"]" * 2_000)
+        self.assertLess(len(raw), updater.MAX_MANIFEST_BYTES)
+
+        with self.assertRaises(ValueError) as context:
+            updater.parse_manifest(raw)
+
+        self.assertNotIsInstance(context.exception, RecursionError)
+
+    def test_parse_manifest_normalizes_parser_recursion_error(self) -> None:
+        raw = (b"[" * 2_000) + b"0" + (b"]" * 2_000)
+        self.assertLess(len(raw), updater.MAX_MANIFEST_BYTES)
+
+        with patch.object(updater.json, "loads", side_effect=RecursionError):
+            with self.assertRaises(ValueError) as context:
+                updater.parse_manifest(raw)
+
+        self.assertIs(type(context.exception), ValueError)
 
     def test_parse_manifest_rejects_non_object_json(self) -> None:
         for value in [None, [], "manifest", 1, True]:
