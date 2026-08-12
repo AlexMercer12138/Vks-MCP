@@ -406,7 +406,9 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         self.assertEqual(result.executable, managed)
         probe.assert_called_once_with(managed)
 
-    def test_external_path_resolution_error_falls_back_after_fresh_probe(self) -> None:
+    def test_external_path_resolution_error_fails_even_if_managed_cli_is_usable(
+        self,
+    ) -> None:
         managed = Path("managed/tools/vks.exe").resolve()
         secret = "secret external resolution detail"
         with (
@@ -417,14 +419,16 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         ):
             result = self.assert_sanitized_result(
                 lambda: updater.ensure_managed_cli(platform_name="nt"),
-                expected_state=updater.UpdateState.FALLBACK,
+                expected_state=updater.UpdateState.FAILED,
                 secret=secret,
             )
 
-        self.assertEqual(result.executable, managed)
-        probe.assert_called_once_with(managed)
+        self.assertIsNone(result.executable)
+        probe.assert_not_called()
 
-    def test_external_path_inspection_error_fails_after_fresh_probe(self) -> None:
+    def test_external_path_inspection_error_fails_even_if_managed_cli_is_usable(
+        self,
+    ) -> None:
         managed = Path("managed/tools/vks.exe").resolve()
         external = Mock()
         secret = "secret external inspection detail"
@@ -434,7 +438,7 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
             patch.object(vks, "managed_vks_path", return_value=managed),
             patch.object(updater, "_expanded_path", return_value=external),
             patch.object(updater, "_same_path", return_value=False),
-            patch.object(updater, "_probe_cli", return_value=False) as probe,
+            patch.object(updater, "_probe_cli", return_value=True) as probe,
         ):
             result = self.assert_sanitized_result(
                 lambda: updater.ensure_managed_cli(platform_name="nt"),
@@ -443,7 +447,30 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
             )
 
         self.assertIsNone(result.executable)
-        probe.assert_called_once_with(managed)
+        probe.assert_not_called()
+
+    def test_confirmed_managed_path_probe_error_uses_second_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        secret = "secret confirmed managed probe detail"
+        with (
+            patch.dict(
+                os.environ,
+                {"VKS_PATH": str(managed), "VKS_AUTO_UPDATE": "0"},
+                clear=True,
+            ),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(
+                updater, "_probe_cli", side_effect=[RuntimeError(secret), True]
+            ) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FALLBACK,
+                secret=secret,
+            )
+
+        self.assertEqual(result.executable, managed)
+        self.assertEqual(probe.call_args_list, [call(managed), call(managed)])
 
     def test_disabled_policy_probe_error_uses_second_fresh_probe(self) -> None:
         managed = Path("managed/tools/vks.exe").resolve()

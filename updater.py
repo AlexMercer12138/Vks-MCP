@@ -425,16 +425,6 @@ def _internal_failure_result(managed_path: Path | None) -> UpdateResult:
 def _ensure_managed_cli(
     managed_path: Path, *, platform_name: str | None
 ) -> UpdateResult:
-    configured_path = os.environ.get("VKS_PATH")
-    if configured_path is not None:
-        external_path = _expanded_path(configured_path)
-        if not _same_path(external_path, managed_path):
-            if external_path.is_file():
-                return UpdateResult(UpdateState.SKIPPED, external_path)
-            return _unavailable_result(
-                "Configured VKS_PATH does not point to a usable CLI"
-            )
-
     effective_platform = os.name if platform_name is None else platform_name
     if os.environ.get("VKS_AUTO_UPDATE") == "0":
         if _probe_cli(managed_path):
@@ -461,16 +451,30 @@ def _ensure_managed_cli(
 def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
     """Apply startup policy with a sanitized boundary around all failures."""
     managed_path: Path | None = None
+    managed_mode_confirmed = False
     try:
         candidate = vks.managed_vks_path()
         if not isinstance(candidate, Path):
             raise TypeError("managed CLI helper returned an invalid path")
         managed_path = candidate
+        configured_path = os.environ.get("VKS_PATH")
+        managed_mode_confirmed = configured_path is None
+        resolved_managed_path = managed_path.resolve()
+        if configured_path is not None:
+            external_path = _expanded_path(configured_path)
+            if not _same_path(external_path, resolved_managed_path):
+                if external_path.is_file():
+                    return UpdateResult(UpdateState.SKIPPED, external_path)
+                return _unavailable_result(
+                    "Configured VKS_PATH does not point to a usable CLI"
+                )
+            managed_mode_confirmed = True
         return _ensure_managed_cli(
-            managed_path.resolve(), platform_name=platform_name
+            resolved_managed_path, platform_name=platform_name
         )
     except Exception:
-        return _internal_failure_result(managed_path)
+        fallback_path = managed_path if managed_mode_confirmed else None
+        return _internal_failure_result(fallback_path)
 
 
 def _object_from_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
