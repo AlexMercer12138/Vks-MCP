@@ -156,13 +156,24 @@ class UrlDownloader:
             total += len(chunk)
             if total > manifest.size or total > MAX_EXECUTABLE_BYTES:
                 raise UpdateError("release asset is larger than declared")
-            output.write(chunk)
+            UrlDownloader._write_all(output, chunk)
             digest.update(chunk)
 
         if total != manifest.size:
             raise UpdateError("release asset is incomplete")
         if digest.hexdigest() != manifest.sha256:
             raise UpdateError("release asset checksum does not match")
+
+    @staticmethod
+    def _write_all(output: BinaryIO, data: bytes) -> None:
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            written = output.write(view[offset:])
+            remaining = len(view) - offset
+            if type(written) is not int or not 0 < written <= remaining:
+                raise UpdateError("release destination returned an invalid write count")
+            offset += written
 
 
 def _object_from_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:

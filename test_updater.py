@@ -81,6 +81,23 @@ class TrackingOutput(io.BytesIO):
         super().close()
 
 
+class ShortWritingOutput(TrackingOutput):
+    def write(self, data: bytes) -> int:
+        written = max(1, len(data) // 2)
+        return super().write(data[:written])
+
+
+class InvalidResultOutput(TrackingOutput):
+    def __init__(self, result: object) -> None:
+        super().__init__()
+        self.result = result
+
+    def write(self, data: bytes) -> object:
+        if callable(self.result):
+            return self.result(data)
+        return self.result
+
+
 class TrackingDestination:
     def __init__(
         self,
@@ -462,6 +479,46 @@ class DownloaderTests(unittest.TestCase):
         self.assertTrue(all(size > 0 for size in response.read_sizes))
         self.assertTrue(response.closed)
         self.assertTrue(destination.output.was_closed)
+
+    def test_download_retries_positive_short_writes_until_chunk_is_complete(self) -> None:
+        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        response = FakeHttpResponse(self.BINARY, asset_url)
+        destination = TrackingDestination()
+        destination.output = ShortWritingOutput()
+
+        updater.UrlDownloader(CapturingOpener(response)).download(
+            self._manifest(), destination
+        )
+
+        self.assertEqual(destination.output.saved_value, self.BINARY)
+        self.assertTrue(response.closed)
+        self.assertTrue(destination.output.was_closed)
+
+    def test_download_rejects_invalid_write_results_and_closes_resources(self) -> None:
+        invalid_results = [
+            None,
+            0,
+            -1,
+            True,
+            1.5,
+            "1",
+            lambda data: len(data) + 1,
+        ]
+        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+
+        for result in invalid_results:
+            with self.subTest(result=result):
+                response = FakeHttpResponse(self.BINARY, asset_url)
+                destination = TrackingDestination()
+                destination.output = InvalidResultOutput(result)
+
+                with self.assertRaises(updater.UpdateError):
+                    updater.UrlDownloader(CapturingOpener(response)).download(
+                        self._manifest(), destination
+                    )
+
+                self.assertTrue(response.closed)
+                self.assertTrue(destination.output.was_closed)
 
     def test_download_rejects_response_larger_than_declared_size(self) -> None:
         data = b"declared-size" + b"!"
