@@ -146,8 +146,13 @@ class FakeMsvcrt:
     LK_NBLCK = 1
     LK_UNLCK = 2
 
-    def __init__(self, *lock_outcomes: object) -> None:
+    def __init__(
+        self,
+        *lock_outcomes: object,
+        unlock_error: BaseException | None = None,
+    ) -> None:
         self.lock_outcomes = list(lock_outcomes)
+        self.unlock_error = unlock_error
         self.calls: list[tuple[int, int, int, int]] = []
 
     def locking(self, descriptor: int, mode: int, byte_count: int) -> None:
@@ -156,6 +161,24 @@ class FakeMsvcrt:
             outcome = self.lock_outcomes.pop(0)
             if isinstance(outcome, BaseException):
                 raise outcome
+        if mode == self.LK_UNLCK and self.unlock_error is not None:
+            raise self.unlock_error
+
+
+class ContentionMsvcrtProxy:
+    def __init__(self, delegate: object, contention_observed: object) -> None:
+        self.delegate = delegate
+        self.contention_observed = contention_observed
+        self.LK_NBLCK = delegate.LK_NBLCK
+        self.LK_UNLCK = delegate.LK_UNLCK
+
+    def locking(self, descriptor: int, mode: int, byte_count: int) -> None:
+        try:
+            self.delegate.locking(descriptor, mode, byte_count)
+        except OSError:
+            if mode == self.LK_NBLCK:
+                self.contention_observed.set()
+            raise
 
 
 class FakeClock:
@@ -177,56 +200,36 @@ class ConcurrentDownloader:
         marker: str,
         binary: bytes,
         version: str,
-        second_attempted: object,
+        contention_observed: object,
     ) -> None:
         self.marker = Path(marker)
         self.binary = binary
         self.manifest = make_manifest(version, binary)
-        self.second_attempted = second_attempted
+        self.contention_observed = contention_observed
 
     def fetch_manifest(self) -> updater.Manifest:
         return self.manifest
 
     def download(self, manifest: updater.Manifest, destination: Path) -> None:
-        if not self.second_attempted.wait(timeout=5):
-            raise OSError("second updater did not attempt the held lock")
+        if not self.contention_observed.wait(timeout=5):
+            raise OSError("second updater did not contend for the held lock")
         with self.marker.open("ab") as marker_output:
             marker_output.write(b"download\n")
         destination.write_bytes(self.binary)
 
 
-class CoordinatedWindowsLock:
-    def __init__(
-        self,
-        directory: Path,
-        role: int,
-        lock_held: object,
-        second_attempted: object,
-        overlap_observed: object,
-    ) -> None:
+class FirstWindowsLock:
+    def __init__(self, directory: Path, first_lock_acquired: object) -> None:
         self.delegate = updater.WindowsUpdateLock(directory)
-        self.role = role
-        self.lock_held = lock_held
-        self.second_attempted = second_attempted
-        self.overlap_observed = overlap_observed
+        self.first_lock_acquired = first_lock_acquired
 
-    def __enter__(self) -> "CoordinatedWindowsLock":
-        if self.role == 1:
-            if not self.lock_held.wait(timeout=5):
-                raise OSError("first updater did not acquire the lock")
-            self.overlap_observed.set()
-            self.second_attempted.set()
+    def __enter__(self) -> "FirstWindowsLock":
         self.delegate.__enter__()
-        if self.role == 0:
-            self.lock_held.set()
+        self.first_lock_acquired.set()
         return self
 
     def __exit__(self, *args: object) -> None:
-        try:
-            self.delegate.__exit__(*args)
-        finally:
-            if self.role == 0:
-                self.lock_held.clear()
+        self.delegate.__exit__(*args)
 
 
 def concurrent_version_runner(args: list[str], **options: object) -> object:
@@ -248,30 +251,37 @@ def concurrent_update_worker(
     marker: str,
     ready: object,
     start: object,
-    lock_held: object,
-    second_attempted: object,
-    overlap_observed: object,
+    first_lock_acquired: object,
+    contention_observed: object,
     results: object,
 ) -> None:
     ready.set()
     if not start.wait(timeout=5):
         results.put("start-timeout")
         return
+    if role == 1 and not first_lock_acquired.wait(timeout=5):
+        results.put("first-lock-timeout")
+        return
+    if role == 0:
+        lock_factory = lambda directory: FirstWindowsLock(
+            directory, first_lock_acquired
+        )
+    else:
+        lock_factory = lambda directory: updater.WindowsUpdateLock(
+            directory,
+            msvcrt_module=ContentionMsvcrtProxy(
+                updater._msvcrt, contention_observed
+            ),
+        )
     result = updater.CliUpdater(
         downloader=ConcurrentDownloader(
             marker,
             b"concurrent release",
             "1.2.3",
-            second_attempted,
+            contention_observed,
         ),
         process_runner=concurrent_version_runner,
-        lock_factory=lambda directory: CoordinatedWindowsLock(
-            directory,
-            role,
-            lock_held,
-            second_attempted,
-            overlap_observed,
-        ),
+        lock_factory=lock_factory,
         replace=os.replace,
     ).ensure(Path(managed))
     results.put(result.state.value)
@@ -1533,6 +1543,31 @@ class CliUpdaterTests(unittest.TestCase):
 
 
 class WindowsUpdateLockTests(unittest.TestCase):
+    def test_contention_proxy_records_only_failed_nonblocking_lock(self) -> None:
+        context = multiprocessing.get_context("spawn")
+        contention_observed = context.Event()
+        successful = FakeMsvcrt()
+        proxy = ContentionMsvcrtProxy(successful, contention_observed)
+
+        with tempfile.TemporaryFile() as lock_file:
+            proxy.locking(lock_file.fileno(), successful.LK_NBLCK, 1)
+            proxy.locking(lock_file.fileno(), successful.LK_UNLCK, 1)
+            self.assertFalse(contention_observed.is_set())
+
+            failing = FakeMsvcrt(OSError("busy"))
+            proxy = ContentionMsvcrtProxy(failing, contention_observed)
+            with self.assertRaises(OSError):
+                proxy.locking(lock_file.fileno(), failing.LK_NBLCK, 1)
+
+        self.assertTrue(contention_observed.is_set())
+        contention_observed.clear()
+        failing_unlock = FakeMsvcrt(unlock_error=OSError("unlock failure"))
+        proxy = ContentionMsvcrtProxy(failing_unlock, contention_observed)
+        with tempfile.TemporaryFile() as lock_file:
+            with self.assertRaises(OSError):
+                proxy.locking(lock_file.fileno(), failing_unlock.LK_UNLCK, 1)
+        self.assertFalse(contention_observed.is_set())
+
     def test_lock_creates_byte_retries_from_offset_zero_then_unlocks(self) -> None:
         fake_msvcrt = FakeMsvcrt(OSError("busy"), None)
         clock = FakeClock()
@@ -1622,9 +1657,8 @@ class WindowsUpdateLockTests(unittest.TestCase):
             marker = directory / "downloads.txt"
             ready = [context.Event(), context.Event()]
             start = context.Event()
-            lock_held = context.Event()
-            second_attempted = context.Event()
-            overlap_observed = context.Event()
+            first_lock_acquired = context.Event()
+            contention_observed = context.Event()
             results = context.Queue()
             processes = [
                 context.Process(
@@ -1635,9 +1669,8 @@ class WindowsUpdateLockTests(unittest.TestCase):
                         str(marker),
                         ready[role],
                         start,
-                        lock_held,
-                        second_attempted,
-                        overlap_observed,
+                        first_lock_acquired,
+                        contention_observed,
                         results,
                     ),
                 )
@@ -1655,8 +1688,7 @@ class WindowsUpdateLockTests(unittest.TestCase):
             self.assertEqual([process.exitcode for process in processes], [0, 0])
             states = sorted(results.get(timeout=2) for _ in range(2))
             self.assertEqual(states, ["current", "updated"])
-            self.assertTrue(second_attempted.is_set())
-            self.assertTrue(overlap_observed.is_set())
+            self.assertTrue(contention_observed.is_set())
             self.assertEqual(marker.read_bytes(), b"download\n")
             self.assertEqual(managed.read_bytes(), b"concurrent release")
             self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])
