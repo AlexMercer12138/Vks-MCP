@@ -404,9 +404,27 @@ def _unavailable_result(message: str) -> UpdateResult:
     return UpdateResult(UpdateState.FAILED, None, message)
 
 
-def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
-    """Apply startup policy for the repository-managed Windows CLI."""
-    managed_path = vks.managed_vks_path().resolve()
+def _internal_failure_result(managed_path: Path | None) -> UpdateResult:
+    try:
+        usable = managed_path is not None and _probe_cli(managed_path)
+    except Exception:
+        usable = False
+    if usable:
+        return UpdateResult(
+            UpdateState.FALLBACK,
+            managed_path,
+            "CLI update encountered an internal error; continuing with the "
+            "installed version",
+        )
+    return _unavailable_result(
+        "CLI update encountered an internal error and no usable installed "
+        "version is available"
+    )
+
+
+def _ensure_managed_cli(
+    managed_path: Path, *, platform_name: str | None
+) -> UpdateResult:
     configured_path = os.environ.get("VKS_PATH")
     if configured_path is not None:
         external_path = _expanded_path(configured_path)
@@ -437,24 +455,22 @@ def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
             "managed CLI is available"
         )
 
+    return CliUpdater.production().ensure(managed_path)
+
+
+def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
+    """Apply startup policy with a sanitized boundary around all failures."""
+    managed_path: Path | None = None
     try:
-        return CliUpdater.production().ensure(managed_path)
-    except Exception:  # Startup must remain safe around programming failures.
-        try:
-            usable = _probe_cli(managed_path)
-        except Exception:
-            usable = False
-        if usable:
-            return UpdateResult(
-                UpdateState.FALLBACK,
-                managed_path,
-                "CLI update encountered an internal error; continuing with the "
-                "installed version",
-            )
-        return _unavailable_result(
-            "CLI update encountered an internal error and no usable installed "
-            "version is available"
+        candidate = vks.managed_vks_path()
+        if not isinstance(candidate, Path):
+            raise TypeError("managed CLI helper returned an invalid path")
+        managed_path = candidate
+        return _ensure_managed_cli(
+            managed_path.resolve(), platform_name=platform_name
         )
+    except Exception:
+        return _internal_failure_result(managed_path)
 
 
 def _object_from_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:

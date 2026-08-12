@@ -352,7 +352,14 @@ def verilator_lint(
 #  Entry point
 # --------------------------------------------------------------------------- #
 def main() -> None:
-    result = updater.ensure_managed_cli()
+    try:
+        result = updater.ensure_managed_cli()
+    except Exception:
+        print(
+            "Managed CLI startup check failed; no usable CLI is available",
+            file=sys.stderr,
+        )
+        raise SystemExit(1) from None
     if result.message:
         print(result.message, file=sys.stderr)
     if not result.can_start:

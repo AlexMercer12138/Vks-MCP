@@ -5,7 +5,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import updater
 import vks
@@ -130,6 +130,24 @@ class VksDiscoveryTests(unittest.TestCase):
 
 
 class ManagedCliStartupPolicyTests(unittest.TestCase):
+    def assert_sanitized_result(
+        self,
+        operation: object,
+        *,
+        expected_state: updater.UpdateState,
+        secret: str,
+    ) -> updater.UpdateResult:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result = operation()
+
+        self.assertEqual(result.state, expected_state)
+        self.assertNotIn(secret, result.message)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        return result
+
     def _ensure(
         self,
         managed: Path,
@@ -349,6 +367,140 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         self.assertEqual(result.state, updater.UpdateState.FAILED)
         self.assertIsNone(result.executable)
         self.assertNotIn("secret updater detail", result.message)
+        probe.assert_called_once_with(managed)
+
+    def test_managed_path_helper_error_is_sanitized_failure(self) -> None:
+        secret = "secret managed helper detail"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                vks, "managed_vks_path", side_effect=RuntimeError(secret)
+            ) as managed_path,
+            patch.object(updater, "_probe_cli") as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FAILED,
+                secret=secret,
+            )
+
+        self.assertIsNone(result.executable)
+        managed_path.assert_called_once_with()
+        probe.assert_not_called()
+
+    def test_managed_path_resolve_error_falls_back_after_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe")
+        secret = "secret managed resolve detail"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(Path, "resolve", side_effect=RuntimeError(secret)),
+            patch.object(updater, "_probe_cli", return_value=True) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FALLBACK,
+                secret=secret,
+            )
+
+        self.assertEqual(result.executable, managed)
+        probe.assert_called_once_with(managed)
+
+    def test_external_path_resolution_error_falls_back_after_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        secret = "secret external resolution detail"
+        with (
+            patch.dict(os.environ, {"VKS_PATH": "external.exe"}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(updater, "_expanded_path", side_effect=RuntimeError(secret)),
+            patch.object(updater, "_probe_cli", return_value=True) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FALLBACK,
+                secret=secret,
+            )
+
+        self.assertEqual(result.executable, managed)
+        probe.assert_called_once_with(managed)
+
+    def test_external_path_inspection_error_fails_after_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        external = Mock()
+        secret = "secret external inspection detail"
+        external.is_file.side_effect = RuntimeError(secret)
+        with (
+            patch.dict(os.environ, {"VKS_PATH": "external.exe"}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(updater, "_expanded_path", return_value=external),
+            patch.object(updater, "_same_path", return_value=False),
+            patch.object(updater, "_probe_cli", return_value=False) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FAILED,
+                secret=secret,
+            )
+
+        self.assertIsNone(result.executable)
+        probe.assert_called_once_with(managed)
+
+    def test_disabled_policy_probe_error_uses_second_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        secret = "secret disabled probe detail"
+        with (
+            patch.dict(os.environ, {"VKS_AUTO_UPDATE": "0"}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(
+                updater, "_probe_cli", side_effect=[RuntimeError(secret), True]
+            ) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FALLBACK,
+                secret=secret,
+            )
+
+        self.assertEqual(result.executable, managed)
+        self.assertEqual(probe.call_args_list, [call(managed), call(managed)])
+
+    def test_non_windows_probe_error_uses_second_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        secret = "secret platform probe detail"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(
+                updater, "_probe_cli", side_effect=[RuntimeError(secret), False]
+            ) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="posix"),
+                expected_state=updater.UpdateState.FAILED,
+                secret=secret,
+            )
+
+        self.assertIsNone(result.executable)
+        self.assertEqual(probe.call_args_list, [call(managed), call(managed)])
+
+    def test_production_factory_error_falls_back_after_fresh_probe(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        secret = "secret production factory detail"
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(
+                updater.CliUpdater, "production", side_effect=RuntimeError(secret)
+            ),
+            patch.object(updater, "_probe_cli", return_value=True) as probe,
+        ):
+            result = self.assert_sanitized_result(
+                lambda: updater.ensure_managed_cli(platform_name="nt"),
+                expected_state=updater.UpdateState.FALLBACK,
+                secret=secret,
+            )
+
+        self.assertEqual(result.executable, managed)
         probe.assert_called_once_with(managed)
 
 

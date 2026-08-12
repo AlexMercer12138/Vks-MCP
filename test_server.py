@@ -142,6 +142,30 @@ class ServerStartupTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "No usable vks CLI is available\n")
         run.assert_not_called()
 
+    def test_unexpected_startup_exception_is_sanitized_and_exits_before_mcp(self) -> None:
+        secret = "secret startup exception detail"
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                server.updater,
+                "ensure_managed_cli",
+                side_effect=RuntimeError(secret),
+            ),
+            patch.object(server.mcp, "run") as run,
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                server.main()
+
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn(secret, stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertTrue(stderr.getvalue().strip())
+        run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
