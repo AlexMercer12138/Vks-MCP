@@ -26,6 +26,59 @@ try:
 except ImportError:
     _msvcrt = None
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class _FileAttributeTagInfo(ctypes.Structure):
+        _fields_ = [
+            ("file_attributes", wintypes.DWORD),
+            ("reparse_tag", wintypes.DWORD),
+        ]
+
+    class _ByHandleFileInformation(ctypes.Structure):
+        _fields_ = [
+            ("file_attributes", wintypes.DWORD),
+            ("creation_time", wintypes.FILETIME),
+            ("last_access_time", wintypes.FILETIME),
+            ("last_write_time", wintypes.FILETIME),
+            ("volume_serial_number", wintypes.DWORD),
+            ("file_size_high", wintypes.DWORD),
+            ("file_size_low", wintypes.DWORD),
+            ("number_of_links", wintypes.DWORD),
+            ("file_index_high", wintypes.DWORD),
+            ("file_index_low", wintypes.DWORD),
+        ]
+
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    _kernel32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    _kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_ByHandleFileInformation),
+    ]
+    _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+else:
+    _kernel32 = None
+
 
 EXPECTED_ASSET = "vks-win-x64.exe"
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -52,6 +105,19 @@ _CLI_RELEASE_TAG_PREFIX = "cli-v"
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_FIELDS = {"schemaVersion", "version", "asset", "size", "sha256"}
 _DEFAULT_DEPENDENCY = object()
+
+_GENERIC_READ = 0x80000000
+_GENERIC_WRITE = 0x40000000
+_FILE_READ_ATTRIBUTES = 0x0080
+_FILE_SHARE_READ = 0x00000001
+_FILE_SHARE_WRITE = 0x00000002
+_OPEN_EXISTING = 3
+_OPEN_ALWAYS = 4
+_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
 
 
 class UpdateError(RuntimeError):
@@ -381,6 +447,7 @@ class WindowsUpdateLock:
         self._monotonic = monotonic
         self._sleep = sleep
         self._file: BinaryIO | None = None
+        self._directory_handle: int | None = None
         self._acquired = False
 
     def __enter__(self) -> "WindowsUpdateLock":
@@ -388,7 +455,10 @@ class WindowsUpdateLock:
             return self
 
         try:
-            self._file = self._path.open("a+b")
+            self._directory_handle = _open_pinned_windows_directory(
+                self._path.parent
+            )
+            self._file = _open_windows_lock_file(self._path)
             self._file.seek(0, os.SEEK_END)
             if self._file.tell() == 0:
                 self._file.write(b"\0")
@@ -424,11 +494,18 @@ class WindowsUpdateLock:
 
     def _close(self) -> None:
         self._acquired = False
-        if self._file is not None:
-            try:
-                self._file.close()
-            finally:
-                self._file = None
+        try:
+            if self._file is not None:
+                try:
+                    self._file.close()
+                finally:
+                    self._file = None
+        finally:
+            if self._directory_handle is not None:
+                try:
+                    _close_windows_handle(self._directory_handle)
+                finally:
+                    self._directory_handle = None
 
 
 class CliUpdater:
@@ -555,6 +632,106 @@ def _probe_cli(executable: Path) -> bool:
     return _probe_version(executable, subprocess.run) is not None
 
 
+def _windows_file_attributes(handle: int) -> int:
+    if _kernel32 is None:
+        raise OSError("Windows file APIs are unavailable")
+    information = _FileAttributeTagInfo()
+    if not _kernel32.GetFileInformationByHandleEx(
+        handle,
+        _FILE_ATTRIBUTE_TAG_INFO_CLASS,
+        ctypes.byref(information),
+        ctypes.sizeof(information),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return information.file_attributes
+
+
+def _windows_file_link_count(handle: int) -> int:
+    if _kernel32 is None:
+        raise OSError("Windows file APIs are unavailable")
+    information = _ByHandleFileInformation()
+    if not _kernel32.GetFileInformationByHandle(
+        handle, ctypes.byref(information)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return information.number_of_links
+
+
+def _create_windows_handle(
+    path: Path, *, access: int, creation: int, flags: int
+) -> int:
+    if _kernel32 is None:
+        raise OSError("Windows file APIs are unavailable")
+    handle = _kernel32.CreateFileW(
+        str(path),
+        access,
+        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        None,
+        creation,
+        flags | _FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return handle
+
+
+def _close_windows_handle(handle: int) -> None:
+    if _kernel32 is not None:
+        _kernel32.CloseHandle(handle)
+
+
+def _open_pinned_windows_directory(directory: Path) -> int | None:
+    if os.name != "nt":
+        return None
+    handle = _create_windows_handle(
+        directory,
+        access=_FILE_READ_ATTRIBUTES,
+        creation=_OPEN_EXISTING,
+        flags=_FILE_FLAG_BACKUP_SEMANTICS,
+    )
+    try:
+        attributes = _windows_file_attributes(handle)
+        if not attributes & _FILE_ATTRIBUTE_DIRECTORY:
+            raise UpdateError("managed CLI directory is not a directory")
+        if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise UpdateError("managed CLI directory must not be a reparse point")
+        return handle
+    except Exception:
+        _close_windows_handle(handle)
+        raise
+
+
+def _open_windows_lock_file(path: Path) -> BinaryIO:
+    if os.name != "nt":
+        return path.open("a+b")
+    handle = _create_windows_handle(
+        path,
+        access=_GENERIC_READ | _GENERIC_WRITE,
+        creation=_OPEN_ALWAYS,
+        flags=0,
+    )
+    try:
+        attributes = _windows_file_attributes(handle)
+        if attributes & (
+            _FILE_ATTRIBUTE_DIRECTORY | _FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise UpdateError("managed CLI lock path is not a regular file")
+        if _windows_file_link_count(handle) != 1:
+            raise UpdateError("managed CLI lock path must not be a hard link")
+        descriptor = _msvcrt.open_osfhandle(
+            handle, os.O_RDWR | getattr(os, "O_BINARY", 0)
+        )
+    except Exception:
+        _close_windows_handle(handle)
+        raise
+    try:
+        return os.fdopen(descriptor, "r+b")
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
 def _lexical_absolute_path(value: str | os.PathLike[str]) -> Path:
     return Path(os.path.abspath(os.path.normpath(os.fspath(value))))
 
@@ -613,9 +790,8 @@ def _internal_failure_result(managed_path: Path | None) -> UpdateResult:
 
 
 def _ensure_managed_cli(
-    managed_path: Path, *, platform_name: str | None
+    managed_path: Path,
 ) -> UpdateResult:
-    effective_platform = os.name if platform_name is None else platform_name
     if os.environ.get("VKS_AUTO_UPDATE") == "0":
         if _probe_cli(managed_path):
             return UpdateResult(UpdateState.SKIPPED, managed_path)
@@ -623,30 +799,31 @@ def _ensure_managed_cli(
             "CLI auto-update is disabled and no usable managed CLI is available"
         )
 
-    if effective_platform != "nt":
-        try:
-            located_path = _lexical_absolute_path(vks.find_vks())
-        except FileNotFoundError:
-            return _unavailable_result(
-                "Managed CLI updates are only available on Windows and no usable "
-                "CLI is available"
-            )
-        try:
-            usable = _probe_cli(located_path)
-        except Exception:
-            return _internal_failure_result(located_path)
-        if usable:
-            return UpdateResult(
-                UpdateState.SKIPPED,
-                located_path,
-                "Managed CLI updates are only available on Windows",
-            )
-        return _unavailable_result(
-            "Managed CLI updates are only available on Windows and the located "
-            "CLI is not usable"
-        )
-
     return CliUpdater.production().ensure(managed_path)
+
+
+def _ensure_non_windows_cli() -> UpdateResult:
+    try:
+        located_path = _lexical_absolute_path(vks.find_vks())
+    except FileNotFoundError:
+        return _unavailable_result(
+            "Managed CLI updates are only available on Windows and no usable "
+            "CLI is available"
+        )
+    try:
+        usable = _probe_cli(located_path)
+    except Exception:
+        return _internal_failure_result(located_path)
+    if usable:
+        return UpdateResult(
+            UpdateState.SKIPPED,
+            located_path,
+            "Managed CLI updates are only available on Windows",
+        )
+    return _unavailable_result(
+        "Managed CLI updates are only available on Windows and the located "
+        "CLI is not usable"
+    )
 
 
 def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
@@ -654,6 +831,9 @@ def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
     managed_path: Path | None = None
     managed_mode_confirmed = False
     try:
+        effective_platform = os.name if platform_name is None else platform_name
+        if effective_platform != "nt":
+            return _ensure_non_windows_cli()
         candidate = vks.managed_vks_path()
         if not isinstance(candidate, Path):
             raise TypeError("managed CLI helper returned an invalid path")
@@ -674,9 +854,7 @@ def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
             _require_safe_managed_target(lexical_managed_path)
         except (UpdateError, OSError):
             return _unavailable_result("Managed CLI path is not safe to update")
-        return _ensure_managed_cli(
-            lexical_managed_path, platform_name=platform_name
-        )
+        return _ensure_managed_cli(lexical_managed_path)
     except Exception:
         fallback_path = managed_path if managed_mode_confirmed else None
         return _internal_failure_result(fallback_path)

@@ -379,6 +379,53 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         probe.assert_called_once_with(external)
         find_vks.assert_called_once_with()
 
+    def test_non_windows_ignores_an_unsafe_managed_path_when_locator_is_valid(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "path" / "vks"
+            external.parent.mkdir()
+            external.touch()
+            managed = root / "tools" / "vks.exe"
+            managed.parent.mkdir()
+            try:
+                managed.symlink_to(root / "missing.exe")
+            except OSError as exc:
+                self.skipTest(f"file links are unavailable: {exc}")
+
+            with patch.object(vks, "find_vks", return_value=str(external)) as find_vks:
+                result, production, probe = self._ensure(
+                    managed, {}, platform_name="posix", usable=True
+                )
+
+        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+        self.assertEqual(result.executable, external)
+        production.assert_not_called()
+        probe.assert_called_once_with(external)
+        find_vks.assert_called_once_with()
+
+    def test_non_windows_disabled_update_still_uses_the_normal_locator(self) -> None:
+        managed = Path("missing/tools/vks.exe").resolve()
+        external = Path("path/vks").resolve()
+
+        with (
+            patch.dict(os.environ, {"VKS_AUTO_UPDATE": "0"}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(vks, "find_vks", return_value=str(external)) as find_vks,
+            patch.object(updater.CliUpdater, "production") as production,
+            patch.object(
+                updater, "_probe_cli", side_effect=lambda path: path == external
+            ) as probe,
+        ):
+            result = updater.ensure_managed_cli(platform_name="posix")
+
+        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+        self.assertEqual(result.executable, external)
+        production.assert_not_called()
+        probe.assert_called_once_with(external)
+        find_vks.assert_called_once_with()
+
     def test_non_windows_fails_when_the_normal_locator_finds_no_cli(self) -> None:
         managed = Path("managed/tools/vks.exe").resolve()
 

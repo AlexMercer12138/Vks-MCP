@@ -1616,6 +1616,52 @@ class CliUpdaterTests(unittest.TestCase):
             self.assertEqual(external.read_bytes(), b"external cli")
             self.assertEqual(downloader.fetch_count, 0)
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows directory junctions")
+    def test_directory_swap_before_lock_cannot_write_outside_managed_tools(
+        self,
+    ) -> None:
+        release = b"new cli"
+        downloader = FakeDownloader(make_manifest("1.1.0", release), release)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            tools = root / "tools"
+            tools.mkdir()
+            managed = tools / "vks.exe"
+            moved_tools = root / "original-tools"
+            external = root / "external"
+            external.mkdir()
+
+            def swap_then_lock(directory: Path) -> updater.WindowsUpdateLock:
+                tools.rename(moved_tools)
+                junction = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", str(tools), str(external)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if junction.returncode != 0:
+                    self.skipTest("directory junctions are unavailable")
+                return updater.WindowsUpdateLock(directory)
+
+            try:
+                result = updater.CliUpdater(
+                    downloader=downloader,
+                    process_runner=ContentVersionRunner({release: "1.1.0"}),
+                    lock_factory=swap_then_lock,
+                    replace=os.replace,
+                ).ensure(managed)
+
+                self.assertEqual(result.state, updater.UpdateState.FAILED)
+                self.assertIsNone(result.executable)
+                self.assertEqual(list(external.iterdir()), [])
+                self.assertEqual(downloader.fetch_count, 0)
+            finally:
+                if tools.is_junction():
+                    tools.rmdir()
+                if moved_tools.exists() and not tools.exists():
+                    moved_tools.rename(tools)
+
     def test_equal_or_newer_valid_local_is_current_without_downloading(self) -> None:
         cases = [("1.2.3", "1.2.3"), ("2.0.0", "1.9.0")]
 
@@ -2098,6 +2144,82 @@ class CliUpdaterTests(unittest.TestCase):
 
 
 class WindowsUpdateLockTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows file handles")
+    def test_lock_rejects_a_hard_link_without_modifying_its_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            tools = root / "tools"
+            tools.mkdir()
+            external = root / "external-lock"
+            external.touch()
+            lock_path = tools / ".vks-update.lock"
+            os.link(external, lock_path)
+
+            with self.assertRaises(updater.UpdateError):
+                with updater.WindowsUpdateLock(tools):
+                    pass
+
+            self.assertEqual(external.read_bytes(), b"")
+
+    def test_lock_file_close_failure_still_releases_the_directory_handle(self) -> None:
+        class FailingClose:
+            def close(self) -> None:
+                raise OSError("close failed")
+
+        lock = updater.WindowsUpdateLock(Path("tools"), msvcrt_module=FakeMsvcrt())
+        lock._file = FailingClose()
+        lock._directory_handle = 123
+
+        with (
+            patch.object(updater, "_close_windows_handle") as close_handle,
+            self.assertRaisesRegex(OSError, "close failed"),
+        ):
+            lock._close()
+
+        close_handle.assert_called_once_with(123)
+        self.assertIsNone(lock._file)
+        self.assertIsNone(lock._directory_handle)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows directory handles")
+    def test_lock_rejects_a_directory_junction_without_writing_through_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "external"
+            external.mkdir()
+            tools = root / "tools"
+            junction = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(tools), str(external)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if junction.returncode != 0:
+                self.skipTest("directory junctions are unavailable")
+
+            with self.assertRaises(updater.UpdateError):
+                with updater.WindowsUpdateLock(tools):
+                    pass
+
+            self.assertFalse((external / ".vks-update.lock").exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows directory handles")
+    def test_lock_pins_the_directory_identity_until_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            tools = root / "tools"
+            moved = root / "moved-tools"
+            tools.mkdir()
+
+            try:
+                with updater.WindowsUpdateLock(tools):
+                    with self.assertRaises(OSError):
+                        tools.rename(moved)
+            finally:
+                if moved.exists() and not tools.exists():
+                    moved.rename(tools)
+
+            tools.rename(moved)
+
     def test_contention_proxy_records_only_failed_nonblocking_lock(self) -> None:
         context = multiprocessing.get_context("spawn")
         contention_observed = context.Event()
