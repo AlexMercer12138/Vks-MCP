@@ -9,11 +9,44 @@ import tempfile
 import time
 import unittest
 import urllib.error
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import updater
+
+
+def release_api_url(page: int) -> str:
+    return (
+        f"{updater.RELEASES_API_URL}?per_page={updater.RELEASES_PER_PAGE}"
+        f"&page={page}"
+    )
+
+
+def release_entry(tag: str = "cli-v1.2.3", **changes: object) -> dict[str, object]:
+    values: dict[str, object] = {
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": False,
+        "immutable": True,
+        "assets": [
+            {
+                "name": "manifest.json",
+                "browser_download_url": "https://attacker.invalid/manifest.json",
+            },
+            {
+                "name": updater.EXPECTED_ASSET,
+                "browser_download_url": "https://attacker.invalid/vks.exe",
+            },
+        ],
+    }
+    values.update(changes)
+    return values
+
+
+def release_page(*entries: object) -> bytes:
+    return json.dumps(entries).encode("utf-8")
 
 
 def make_manifest(version: str, binary: bytes) -> updater.Manifest:
@@ -294,11 +327,13 @@ class FakeHttpResponse:
         url: str,
         *,
         read_error: BaseException | None = None,
+        exit_error: BaseException | None = None,
     ) -> None:
         self._stream = io.BytesIO(data) if isinstance(data, bytes) else None
         self._data = data
         self._url = url
         self._read_error = read_error
+        self._exit_error = exit_error
         self.read_sizes: list[int] = []
         self.closed = False
 
@@ -323,6 +358,8 @@ class FakeHttpResponse:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+        if self._exit_error is not None:
+            raise self._exit_error
 
 
 class CapturingOpener:
@@ -493,6 +530,14 @@ class VersionAndManifestTests(unittest.TestCase):
 
         self.assertIs(type(context.exception), ValueError)
 
+    def test_parse_manifest_rejects_nonstandard_json_constants(self) -> None:
+        for constant in [b"NaN", b"Infinity", b"-Infinity"]:
+            with self.subTest(constant=constant):
+                raw = self._encode_manifest().replace(b"123456", constant)
+
+                with self.assertRaises(ValueError):
+                    updater.parse_manifest(raw)
+
     def test_parse_manifest_rejects_deeply_nested_document_as_value_error(self) -> None:
         raw = (b"[" * 2_000) + b"0" + (b"]" * 2_000)
         self.assertLess(len(raw), updater.MAX_MANIFEST_BYTES)
@@ -631,16 +676,372 @@ class DownloaderTests(unittest.TestCase):
     def _headers(request: object) -> dict[str, str]:
         return {key.lower(): value for key, value in request.header_items()}
 
-    def test_fetch_manifest_uses_bounded_https_json_request(self) -> None:
-        response = FakeHttpResponse(self._manifest_bytes(), updater.MANIFEST_URL)
+    @staticmethod
+    def _manifest_url(tag: str = "cli-v1.2.3") -> str:
+        return (
+            "https://github.com/AlexMercer12138/Vks-MCP/releases/download/"
+            f"{tag}/manifest.json"
+        )
+
+    @staticmethod
+    def _asset_url(tag: str = "cli-v1.2.3") -> str:
+        return (
+            "https://github.com/AlexMercer12138/Vks-MCP/releases/download/"
+            f"{tag}/{updater.EXPECTED_ASSET}"
+        )
+
+    def _resolved_downloader(
+        self,
+        *asset_outcomes: object,
+        tag: str = "cli-v1.2.3",
+        manifest_changes: dict[str, object] | None = None,
+    ) -> tuple[updater.UrlDownloader, CapturingOpener, updater.Manifest]:
+        changes = manifest_changes or {}
+        outcomes: list[object] = [
+            FakeHttpResponse(
+                release_page(release_entry(tag)), release_api_url(1)
+            ),
+            FakeHttpResponse(
+                self._manifest_bytes(**changes), self._manifest_url(tag)
+            ),
+        ]
+        outcomes.extend(asset_outcomes)
+        opener = CapturingOpener(*outcomes)
+        downloader = updater.UrlDownloader(open_url=opener)
+        manifest = downloader.fetch_manifest()
+        return downloader, opener, manifest
+
+    def test_fetch_manifest_selects_highest_immutable_strict_release(self) -> None:
+        releases = release_page(
+            release_entry("cli-v1.9.0"),
+            release_entry("ordinary-release", immutable=False, assets=[]),
+            release_entry("cli-v2.0.0"),
+            release_entry("cli-v1.10.0"),
+        )
+        responses = [
+            FakeHttpResponse(releases, release_api_url(1)),
+            FakeHttpResponse(
+                self._manifest_bytes(version="2.0.0"),
+                self._manifest_url("cli-v2.0.0"),
+            ),
+        ]
+        opener = CapturingOpener(*responses)
+
+        manifest = updater.UrlDownloader(open_url=opener).fetch_manifest()
+
+        self.assertEqual(manifest.version_tuple, (2, 0, 0))
+        self.assertEqual(
+            [call[0].full_url for call in opener.calls],
+            [release_api_url(1), self._manifest_url("cli-v2.0.0")],
+        )
+        for response in responses:
+            self.assertTrue(response.closed)
+
+    def test_release_assets_are_an_exact_order_independent_set(self) -> None:
+        reversed_assets = list(reversed(release_entry()["assets"]))
+        responses = [
+            FakeHttpResponse(
+                release_page(release_entry(assets=reversed_assets)),
+                release_api_url(1),
+            ),
+            FakeHttpResponse(self._manifest_bytes(), self._manifest_url()),
+        ]
+
+        manifest = updater.UrlDownloader(
+            CapturingOpener(*responses)
+        ).fetch_manifest()
+
+        self.assertEqual(manifest.version_tuple, (1, 2, 3))
+        self.assertTrue(all(response.closed for response in responses))
+
+    def test_release_api_request_is_fixed_bounded_and_identified(self) -> None:
+        release_response = FakeHttpResponse(
+            release_page(release_entry()), release_api_url(1)
+        )
+        manifest_response = FakeHttpResponse(
+            self._manifest_bytes(), self._manifest_url()
+        )
+        opener = CapturingOpener(release_response, manifest_response)
+
+        updater.UrlDownloader(open_url=opener).fetch_manifest()
+
+        request, timeout = opener.calls[0]
+        self.assertEqual(
+            request.full_url,
+            "https://api.github.com/repos/AlexMercer12138/Vks-MCP/releases"
+            "?per_page=100&page=1",
+        )
+        self.assertEqual(timeout, updater.HTTP_TIMEOUT_SECONDS)
+        headers = self._headers(request)
+        self.assertEqual(headers["accept"], "application/vnd.github+json")
+        self.assertTrue(headers["user-agent"])
+        self.assertEqual(
+            release_response.read_sizes, [updater.MAX_RELEASE_PAGE_BYTES + 1]
+        )
+
+    def test_resolver_rejects_page_with_more_than_requested_entries(self) -> None:
+        response = FakeHttpResponse(
+            release_page(
+                *(release_entry(f"ordinary-{index}") for index in range(101))
+            ),
+            release_api_url(1),
+        )
         opener = CapturingOpener(response)
+
+        with self.assertRaises(updater.UpdateError):
+            updater.UrlDownloader(open_url=opener).fetch_manifest()
+
+        self.assertEqual(len(opener.calls), 1)
+        self.assertTrue(response.closed)
+
+    def test_resolver_paginates_full_pages_and_stops_on_short_page(self) -> None:
+        full_page = release_page(
+            *(release_entry(f"ordinary-{index}") for index in range(100))
+        )
+        responses = [
+            FakeHttpResponse(full_page, release_api_url(1)),
+            FakeHttpResponse(
+                release_page(release_entry("cli-v3.4.5")), release_api_url(2)
+            ),
+            FakeHttpResponse(
+                self._manifest_bytes(version="3.4.5"),
+                self._manifest_url("cli-v3.4.5"),
+            ),
+        ]
+        opener = CapturingOpener(*responses)
+
+        manifest = updater.UrlDownloader(open_url=opener).fetch_manifest()
+
+        self.assertEqual(manifest.version_tuple, (3, 4, 5))
+        self.assertEqual(
+            [call[0].full_url for call in opener.calls[:2]],
+            [release_api_url(1), release_api_url(2)],
+        )
+        self.assertTrue(all(response.closed for response in responses))
+
+    def test_resolver_rejects_full_final_page_as_truncated(self) -> None:
+        responses = [
+            FakeHttpResponse(
+                release_page(
+                    *(
+                        release_entry(f"ordinary-{page}-{index}")
+                        for index in range(100)
+                    )
+                ),
+                release_api_url(page),
+            )
+            for page in range(1, 11)
+        ]
+        opener = CapturingOpener(*responses)
+
+        with self.assertRaises(updater.UpdateError):
+            updater.UrlDownloader(open_url=opener).fetch_manifest()
+
+        self.assertEqual(len(opener.calls), 10)
+        self.assertTrue(all(response.closed for response in responses))
+
+    def test_resolver_ignores_unrelated_releases_but_requires_eligible_cli(self) -> None:
+        response = FakeHttpResponse(
+            release_page(
+                release_entry("ordinary", immutable=False, assets=[]),
+                release_entry("v1.2.3", prerelease=True, assets=[]),
+            ),
+            release_api_url(1),
+        )
+
+        with self.assertRaises(updater.UpdateError):
+            updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+
+        self.assertTrue(response.closed)
+
+    def test_invalid_matching_cli_release_fails_instead_of_downgrading(self) -> None:
+        invalid_matching_releases = [
+            release_entry("cli-v2.0.0", draft=True),
+            release_entry("cli-v2.0.0", prerelease=True),
+            release_entry("cli-v2.0.0", immutable=False),
+            release_entry("cli-v02.0.0"),
+            release_entry("cli-v65535.0.0"),
+            release_entry("cli-v999999999999999999999999.0.0"),
+            release_entry("cli-v2.0"),
+            release_entry("cli-v2.0.0-beta"),
+            release_entry("cli-v2.0.0 "),
+            release_entry("cli-v2.0.0", assets=[]),
+            release_entry(
+                "cli-v2.0.0",
+                assets=[
+                    {"name": "manifest.json"},
+                    {"name": updater.EXPECTED_ASSET},
+                    {"name": "extra.txt"},
+                ],
+            ),
+            release_entry(
+                "cli-v2.0.0",
+                assets=[
+                    {"name": "manifest.json"},
+                    {"name": "manifest.json"},
+                    {"name": updater.EXPECTED_ASSET},
+                ],
+            ),
+        ]
+
+        for invalid in invalid_matching_releases:
+            with self.subTest(invalid=invalid):
+                response = FakeHttpResponse(
+                    release_page(release_entry("cli-v1.0.0"), invalid),
+                    release_api_url(1),
+                )
+                with self.assertRaises(updater.UpdateError):
+                    updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+                self.assertTrue(response.closed)
+
+    def test_resolver_rejects_malformed_schema_and_duplicate_fields(self) -> None:
+        malformed_pages = [
+            b"not-json",
+            b"{}",
+            b"[null]",
+            release_page({"tag_name": "ordinary"}),
+            release_page(
+                release_entry("ordinary", draft=0)
+            ),
+            release_page(
+                release_entry("ordinary", assets=[{"name": 1}])
+            ),
+            b'[{"tag_name":"ordinary","tag_name":"cli-v1.2.3",'
+            b'"draft":false,"prerelease":false,"immutable":true,"assets":[]}]',
+            *(
+                release_page(release_entry(unexpected=value))
+                for value in [float("nan"), float("inf"), float("-inf")]
+            ),
+        ]
+
+        for raw in malformed_pages:
+            with self.subTest(raw=raw):
+                response = FakeHttpResponse(raw, release_api_url(1))
+                with self.assertRaises(updater.UpdateError):
+                    updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+                self.assertTrue(response.closed)
+
+    def test_resolver_rejects_oversized_or_non_bytes_page_and_closes(self) -> None:
+        for data in [b" " * (1024 * 1024 + 1), "not-bytes"]:
+            with self.subTest(data_type=type(data).__name__):
+                response = FakeHttpResponse(data, release_api_url(1))
+                with self.assertRaises(updater.UpdateError):
+                    updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+                self.assertTrue(response.closed)
+
+    def test_resolver_normalizes_transport_and_parser_errors(self) -> None:
+        failures = [
+            urllib.error.URLError("api-secret"),
+            TimeoutError("api-secret"),
+            OSError("api-secret"),
+            http.client.IncompleteRead(b"api-secret", 100),
+            RecursionError("api-secret"),
+        ]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                if isinstance(failure, RecursionError):
+                    response = FakeHttpResponse(b"[]", release_api_url(1))
+                    opener = CapturingOpener(response)
+                    patcher = patch.object(
+                        updater.json, "loads", side_effect=failure
+                    )
+                else:
+                    response = None
+                    opener = CapturingOpener(failure)
+                    patcher = patch.object(updater.json, "loads", wraps=json.loads)
+                with patcher:
+                    with self.assertRaises(updater.UpdateError) as context:
+                        updater.UrlDownloader(opener).fetch_manifest()
+                self.assertNotIn("secret", str(context.exception))
+                if response is not None:
+                    self.assertTrue(response.closed)
+
+    def test_manifest_version_must_match_selected_release_before_asset(self) -> None:
+        for manifest_version in ["1.9.0", " 2.0.0"]:
+            with self.subTest(manifest_version=manifest_version):
+                responses = [
+                    FakeHttpResponse(
+                        release_page(release_entry("cli-v2.0.0")),
+                        release_api_url(1),
+                    ),
+                    FakeHttpResponse(
+                        self._manifest_bytes(version=manifest_version),
+                        self._manifest_url("cli-v2.0.0"),
+                    ),
+                ]
+                opener = CapturingOpener(*responses)
+
+                with self.assertRaises(updater.UpdateError):
+                    updater.UrlDownloader(open_url=opener).fetch_manifest()
+
+                self.assertEqual(len(opener.calls), 2)
+                self.assertTrue(all(response.closed for response in responses))
+
+    def test_download_requires_manifest_from_same_resolved_release(self) -> None:
+        downloader, opener, manifest = self._resolved_downloader()
+        destination = TrackingDestination()
+
+        with self.assertRaises(updater.UpdateError):
+            downloader.download(replace(manifest, version="1.2.4"), destination)
+
+        self.assertEqual(len(opener.calls), 2)
+        self.assertEqual(destination.open_calls, [])
+
+    def test_failed_refetch_invalidates_the_previous_manifest_binding(self) -> None:
+        responses = [
+            FakeHttpResponse(
+                release_page(release_entry()), release_api_url(1)
+            ),
+            FakeHttpResponse(self._manifest_bytes(), self._manifest_url()),
+            FakeHttpResponse(b"not-json", release_api_url(1)),
+        ]
+        opener = CapturingOpener(*responses)
+        downloader = updater.UrlDownloader(opener)
+        manifest = downloader.fetch_manifest()
+
+        with self.assertRaises(updater.UpdateError):
+            downloader.fetch_manifest()
+        with self.assertRaises(updater.UpdateError):
+            downloader.download(manifest, TrackingDestination())
+
+        self.assertEqual(len(opener.calls), 3)
+        self.assertTrue(all(response.closed for response in responses))
+
+    def test_manifest_close_failure_does_not_leave_a_download_binding(self) -> None:
+        response = FakeHttpResponse(
+            self._manifest_bytes(),
+            self._manifest_url(),
+            exit_error=OSError("close failed"),
+        )
+        downloader = updater.UrlDownloader(
+            CapturingOpener(
+                FakeHttpResponse(
+                    release_page(release_entry()), release_api_url(1)
+                ),
+                response,
+            )
+        )
+
+        with self.assertRaises(updater.UpdateError):
+            downloader.fetch_manifest()
+
+        self.assertIsNone(downloader._selected_release)
+        self.assertIsNone(downloader._selected_manifest)
+        self.assertTrue(response.closed)
+
+    def test_fetch_manifest_uses_bounded_https_json_request(self) -> None:
+        release_response = FakeHttpResponse(
+            release_page(release_entry()), release_api_url(1)
+        )
+        response = FakeHttpResponse(self._manifest_bytes(), self._manifest_url())
+        opener = CapturingOpener(release_response, response)
 
         manifest = updater.UrlDownloader(open_url=opener).fetch_manifest()
 
         self.assertEqual(manifest, self._manifest())
-        request, timeout = opener.calls[0]
+        request, timeout = opener.calls[1]
         self.assertTrue(request.full_url.startswith("https://"))
-        self.assertEqual(request.full_url, updater.MANIFEST_URL)
+        self.assertEqual(request.full_url, self._manifest_url())
         self.assertEqual(timeout, updater.HTTP_TIMEOUT_SECONDS)
         headers = self._headers(request)
         self.assertEqual(headers["accept"], "application/json")
@@ -652,20 +1053,34 @@ class DownloaderTests(unittest.TestCase):
 
     def test_fetch_manifest_rejects_oversized_response_and_closes_it(self) -> None:
         response = FakeHttpResponse(
-            b" " * (updater.MAX_MANIFEST_BYTES + 1), updater.MANIFEST_URL
+            b" " * (updater.MAX_MANIFEST_BYTES + 1), self._manifest_url()
         )
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+            updater.UrlDownloader(
+                CapturingOpener(
+                    FakeHttpResponse(
+                        release_page(release_entry()), release_api_url(1)
+                    ),
+                    response,
+                )
+            ).fetch_manifest()
 
         self.assertTrue(response.closed)
 
     def test_fetch_manifest_normalizes_parse_failure_without_raw_content(self) -> None:
         secret = "raw-secret-that-must-not-leak"
-        response = FakeHttpResponse(secret.encode("ascii"), updater.MANIFEST_URL)
+        response = FakeHttpResponse(secret.encode("ascii"), self._manifest_url())
 
         with self.assertRaises(updater.UpdateError) as context:
-            updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+            updater.UrlDownloader(
+                CapturingOpener(
+                    FakeHttpResponse(
+                        release_page(release_entry()), release_api_url(1)
+                    ),
+                    response,
+                )
+            ).fetch_manifest()
 
         self.assertNotIn(secret, str(context.exception))
         self.assertTrue(response.closed)
@@ -673,15 +1088,51 @@ class DownloaderTests(unittest.TestCase):
     def test_fetch_manifest_rejects_non_https_request_before_network(self) -> None:
         opener = CapturingOpener()
 
-        with patch.object(updater, "MANIFEST_URL", "http://example.test/manifest.json"):
+        with patch.object(
+            updater, "RELEASES_API_URL", "http://example.test/releases"
+        ):
             with self.assertRaises(updater.UpdateError):
                 updater.UrlDownloader(opener).fetch_manifest()
 
         self.assertEqual(opener.calls, [])
 
+    def test_fetch_manifest_rejects_non_https_download_base_after_resolution(self) -> None:
+        response = FakeHttpResponse(
+            release_page(release_entry()), release_api_url(1)
+        )
+        opener = CapturingOpener(response)
+
+        with patch.object(
+            updater,
+            "RELEASE_DOWNLOAD_BASE_URL",
+            "http://example.test/releases/download",
+        ):
+            with self.assertRaises(updater.UpdateError):
+                updater.UrlDownloader(opener).fetch_manifest()
+
+        self.assertEqual(len(opener.calls), 1)
+        self.assertTrue(response.closed)
+
     def test_fetch_manifest_rejects_non_https_redirect_and_closes_response(self) -> None:
         response = FakeHttpResponse(
             self._manifest_bytes(), "http://example.test/manifest.json"
+        )
+
+        with self.assertRaises(updater.UpdateError):
+            updater.UrlDownloader(
+                CapturingOpener(
+                    FakeHttpResponse(
+                        release_page(release_entry()), release_api_url(1)
+                    ),
+                    response,
+                )
+            ).fetch_manifest()
+
+        self.assertTrue(response.closed)
+
+    def test_release_api_rejects_non_https_redirect_and_closes_response(self) -> None:
+        response = FakeHttpResponse(
+            release_page(release_entry()), "http://example.test/releases"
         )
 
         with self.assertRaises(updater.UpdateError):
@@ -707,42 +1158,62 @@ class DownloaderTests(unittest.TestCase):
 
         for failure in failures:
             with self.subTest(failure=type(failure).__name__):
+                release_response = FakeHttpResponse(
+                    release_page(release_entry()), release_api_url(1)
+                )
                 with self.assertRaises(updater.UpdateError) as context:
-                    updater.UrlDownloader(CapturingOpener(failure)).fetch_manifest()
+                    updater.UrlDownloader(
+                        CapturingOpener(release_response, failure)
+                    ).fetch_manifest()
 
                 message = str(context.exception)
                 self.assertNotIn("secret", message)
                 self.assertNotIn("?", message)
+                self.assertTrue(release_response.closed)
 
     def test_fetch_manifest_normalizes_read_failure_and_closes_response(self) -> None:
         response = FakeHttpResponse(
             b"",
-            updater.MANIFEST_URL,
+            self._manifest_url(),
             read_error=http.client.IncompleteRead(b"secret", 10),
         )
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+            updater.UrlDownloader(
+                CapturingOpener(
+                    FakeHttpResponse(
+                        release_page(release_entry()), release_api_url(1)
+                    ),
+                    response,
+                )
+            ).fetch_manifest()
 
         self.assertTrue(response.closed)
 
     def test_fetch_manifest_normalizes_malformed_response_and_closes_it(self) -> None:
-        response = FakeHttpResponse("not bytes", updater.MANIFEST_URL)
+        response = FakeHttpResponse("not bytes", self._manifest_url())
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).fetch_manifest()
+            updater.UrlDownloader(
+                CapturingOpener(
+                    FakeHttpResponse(
+                        release_page(release_entry()), release_api_url(1)
+                    ),
+                    response,
+                )
+            ).fetch_manifest()
 
         self.assertTrue(response.closed)
 
     def test_download_streams_valid_binary_with_asset_headers(self) -> None:
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        asset_url = self._asset_url()
         response = FakeHttpResponse(self.BINARY, asset_url)
-        opener = CapturingOpener(response)
+        downloader, opener, manifest = self._resolved_downloader(response)
         destination = TrackingDestination()
 
-        updater.UrlDownloader(opener).download(self._manifest(), destination)
+        downloader.download(manifest, destination)
 
-        request, timeout = opener.calls[0]
+        request, timeout = opener.calls[2]
         self.assertEqual(request.full_url, asset_url)
         self.assertTrue(request.full_url.startswith("https://"))
         self.assertEqual(timeout, updater.HTTP_TIMEOUT_SECONDS)
@@ -757,14 +1228,13 @@ class DownloaderTests(unittest.TestCase):
         self.assertTrue(destination.output.was_closed)
 
     def test_download_retries_positive_short_writes_until_chunk_is_complete(self) -> None:
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        asset_url = self._asset_url()
         response = FakeHttpResponse(self.BINARY, asset_url)
         destination = TrackingDestination()
         destination.output = ShortWritingOutput()
+        downloader, _, manifest = self._resolved_downloader(response)
 
-        updater.UrlDownloader(CapturingOpener(response)).download(
-            self._manifest(), destination
-        )
+        downloader.download(manifest, destination)
 
         self.assertEqual(destination.output.saved_value, self.BINARY)
         self.assertTrue(response.closed)
@@ -780,88 +1250,91 @@ class DownloaderTests(unittest.TestCase):
             "1",
             lambda data: len(data) + 1,
         ]
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        asset_url = self._asset_url()
 
         for result in invalid_results:
             with self.subTest(result=result):
                 response = FakeHttpResponse(self.BINARY, asset_url)
                 destination = TrackingDestination()
                 destination.output = InvalidResultOutput(result)
+                downloader, _, manifest = self._resolved_downloader(response)
 
                 with self.assertRaises(updater.UpdateError):
-                    updater.UrlDownloader(CapturingOpener(response)).download(
-                        self._manifest(), destination
-                    )
+                    downloader.download(manifest, destination)
 
                 self.assertTrue(response.closed)
                 self.assertTrue(destination.output.was_closed)
 
     def test_download_rejects_response_larger_than_declared_size(self) -> None:
         data = b"declared-size" + b"!"
-        manifest = self._manifest(
-            size=len(data) - 1, sha256=hashlib.sha256(data[:-1]).hexdigest()
-        )
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        manifest_changes = {
+            "size": len(data) - 1,
+            "sha256": hashlib.sha256(data[:-1]).hexdigest(),
+        }
+        asset_url = self._asset_url()
         response = FakeHttpResponse(data, asset_url)
         destination = TrackingDestination()
+        downloader, _, manifest = self._resolved_downloader(
+            response, manifest_changes=manifest_changes
+        )
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).download(
-                manifest, destination
-            )
+            downloader.download(manifest, destination)
 
         self.assertTrue(response.closed)
         self.assertTrue(destination.output.was_closed)
 
     def test_download_rejects_response_smaller_than_declared_size(self) -> None:
         data = b"incomplete"
-        manifest = self._manifest(
-            size=len(data) + 1, sha256=hashlib.sha256(data).hexdigest()
-        )
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        manifest_changes = {
+            "size": len(data) + 1,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        asset_url = self._asset_url()
         response = FakeHttpResponse(data, asset_url)
         destination = TrackingDestination()
+        downloader, _, manifest = self._resolved_downloader(
+            response, manifest_changes=manifest_changes
+        )
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).download(
-                manifest, destination
-            )
+            downloader.download(manifest, destination)
 
         self.assertTrue(response.closed)
         self.assertTrue(destination.output.was_closed)
 
     def test_download_rejects_declared_over_max_before_network_or_destination(self) -> None:
-        opener = CapturingOpener()
         destination = TrackingDestination()
-        manifest = self._manifest(size=updater.MAX_EXECUTABLE_BYTES + 1)
+        downloader, opener, manifest = self._resolved_downloader()
+        object.__setattr__(manifest, "size", updater.MAX_EXECUTABLE_BYTES + 1)
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(opener).download(manifest, destination)
+            downloader.download(manifest, destination)
 
-        self.assertEqual(opener.calls, [])
+        self.assertEqual(len(opener.calls), 2)
         self.assertEqual(destination.open_calls, [])
 
     def test_download_revalidates_expected_asset_at_boundary(self) -> None:
-        opener = CapturingOpener()
         destination = TrackingDestination()
+        downloader, opener, manifest = self._resolved_downloader()
+        object.__setattr__(manifest, "asset", "../vks.exe")
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(opener).download(
-                self._manifest(asset="../vks.exe"), destination
-            )
+            downloader.download(manifest, destination)
 
-        self.assertEqual(opener.calls, [])
+        self.assertEqual(len(opener.calls), 2)
         self.assertEqual(destination.open_calls, [])
 
     def test_download_rejects_sha256_mismatch(self) -> None:
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        asset_url = self._asset_url()
         response = FakeHttpResponse(self.BINARY, asset_url)
         destination = TrackingDestination()
+        downloader, _, manifest = self._resolved_downloader(
+            response, manifest_changes={"sha256": "0" * 64}
+        )
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).download(
-                self._manifest(sha256="0" * 64), destination
-            )
+            downloader.download(manifest, destination)
 
         self.assertTrue(response.closed)
         self.assertTrue(destination.output.was_closed)
@@ -871,11 +1344,10 @@ class DownloaderTests(unittest.TestCase):
             self.BINARY, "http://example.test/vks-win-x64.exe"
         )
         destination = TrackingDestination()
+        downloader, _, manifest = self._resolved_downloader(response)
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).download(
-                self._manifest(), destination
-            )
+            downloader.download(manifest, destination)
 
         self.assertTrue(response.closed)
         self.assertEqual(destination.open_calls, [])
@@ -898,32 +1370,30 @@ class DownloaderTests(unittest.TestCase):
 
         for failure in failures:
             with self.subTest(failure=type(failure).__name__):
+                downloader, _, manifest = self._resolved_downloader(failure)
                 with self.assertRaises(updater.UpdateError) as context:
-                    updater.UrlDownloader(CapturingOpener(failure)).download(
-                        self._manifest(), TrackingDestination()
-                    )
+                    downloader.download(manifest, TrackingDestination())
 
                 message = str(context.exception)
                 self.assertNotIn("secret", message)
                 self.assertNotIn("?", message)
 
     def test_download_normalizes_read_failure_and_closes_resources(self) -> None:
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        asset_url = self._asset_url()
         response = FakeHttpResponse(
             b"", asset_url, read_error=http.client.IncompleteRead(b"secret", 10)
         )
         destination = TrackingDestination()
+        downloader, _, manifest = self._resolved_downloader(response)
 
         with self.assertRaises(updater.UpdateError):
-            updater.UrlDownloader(CapturingOpener(response)).download(
-                self._manifest(), destination
-            )
+            downloader.download(manifest, destination)
 
         self.assertTrue(response.closed)
         self.assertTrue(destination.output.was_closed)
 
     def test_download_normalizes_destination_failures_and_closes_resources(self) -> None:
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        asset_url = self._asset_url()
         cases = [
             TrackingDestination(open_error=OSError("open secret")),
             TrackingDestination(write_error=OSError("write secret")),
@@ -932,10 +1402,9 @@ class DownloaderTests(unittest.TestCase):
         for destination in cases:
             with self.subTest(open_error=destination.open_error is not None):
                 response = FakeHttpResponse(self.BINARY, asset_url)
+                downloader, _, manifest = self._resolved_downloader(response)
                 with self.assertRaises(updater.UpdateError) as context:
-                    updater.UrlDownloader(CapturingOpener(response)).download(
-                        self._manifest(), destination
-                    )
+                    downloader.download(manifest, destination)
 
                 self.assertNotIn("secret", str(context.exception))
                 self.assertTrue(response.closed)
@@ -944,17 +1413,20 @@ class DownloaderTests(unittest.TestCase):
 
     def test_download_writes_only_to_caller_provided_destination(self) -> None:
         data = b"provided destination only"
-        manifest = self._manifest(
-            size=len(data), sha256=hashlib.sha256(data).hexdigest()
-        )
-        asset_url = f"{updater.LATEST_BASE_URL}/{updater.EXPECTED_ASSET}"
+        manifest_changes = {
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        asset_url = self._asset_url()
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             directory = Path(temporary_directory)
             destination = directory / "staged.bin"
-            updater.UrlDownloader(
-                CapturingOpener(FakeHttpResponse(data, asset_url))
-            ).download(manifest, destination)
+            downloader, _, manifest = self._resolved_downloader(
+                FakeHttpResponse(data, asset_url),
+                manifest_changes=manifest_changes,
+            )
+            downloader.download(manifest, destination)
 
             self.assertEqual(destination.read_bytes(), data)
             self.assertFalse((directory / "tools" / "vks.exe").exists())

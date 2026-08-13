@@ -15,6 +15,12 @@ VksMcpServer 目前仅在 Windows x64 上自动托管 vks CLI。第一次启动 
 源码仓库虽然是私有仓库，但发布后的 CLI 文件由公开的 Vks-MCP Release
 提供，使用者不需要访问 VeriSim 仓库。
 
+更新器通过公开的 GitHub Releases API 枚举发布记录，并按三段数字版本选择最高的
+`cli-vMAJOR.MINOR.PATCH`。候选 Release 必须不是草稿或预发布、已启用 immutable，
+并且只包含 `manifest.json` 和 `vks-win-x64.exe` 两个约定资产。更新检查不依赖仓库的
+GitHub `latest` 指针；任何名称看似 CLI Release 但不满足上述契约的记录都会使本次
+更新失败，而不会静默回退到更旧版本。
+
 需要禁用网络检查时，将 `VKS_AUTO_UPDATE` 设置为 `0`。如果 `VKS_PATH`
 指向不同于项目内 `tools/vks.exe` 的自定义可执行文件，则该文件视为外部安装，
 不会由 VksMcpServer 更新。更新失败或离线时，只要已有 CLI 仍然可用，MCP

@@ -29,10 +29,15 @@ except ImportError:
 EXPECTED_ASSET = "vks-win-x64.exe"
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
-LATEST_BASE_URL = (
-    "https://github.com/AlexMercer12138/Vks-MCP/releases/latest/download"
+RELEASES_API_URL = (
+    "https://api.github.com/repos/AlexMercer12138/Vks-MCP/releases"
 )
-MANIFEST_URL = f"{LATEST_BASE_URL}/manifest.json"
+RELEASE_DOWNLOAD_BASE_URL = (
+    "https://github.com/AlexMercer12138/Vks-MCP/releases/download"
+)
+RELEASES_PER_PAGE = 100
+MAX_RELEASE_PAGES = 10
+MAX_RELEASE_PAGE_BYTES = 1024 * 1024
 HTTP_TIMEOUT_SECONDS = 5
 USER_AGENT = "Vks-MCP-Updater/1"
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
@@ -42,6 +47,7 @@ MAX_VERSION_COMPONENT = 65534
 _VERSION_PATTERN = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 )
+_CLI_RELEASE_TAG_PREFIX = "cli-v"
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 _MANIFEST_FIELDS = {"schemaVersion", "version", "asset", "size", "sha256"}
 _DEFAULT_DEPENDENCY = object()
@@ -79,6 +85,12 @@ class Manifest:
     sha256: str
 
 
+@dataclass(frozen=True)
+class _SelectedRelease:
+    tag: str
+    version_tuple: tuple[int, int, int]
+
+
 class UrlDownloader:
     """Download and verify release artifacts from the fixed HTTPS endpoint."""
 
@@ -87,6 +99,8 @@ class UrlDownloader:
         open_url: Callable[..., object] = urllib.request.urlopen,
     ) -> None:
         self._open_url = open_url
+        self._selected_release: _SelectedRelease | None = None
+        self._selected_manifest: Manifest | None = None
 
     @staticmethod
     def _require_https(url: object) -> None:
@@ -119,8 +133,14 @@ class UrlDownloader:
             raise UpdateError("release request failed") from None
 
     def fetch_manifest(self) -> Manifest:
-        """Fetch and parse the bounded release manifest."""
-        request = self._request(MANIFEST_URL, "application/json")
+        """Resolve the highest eligible release and fetch its bounded manifest."""
+        self._selected_release = None
+        self._selected_manifest = None
+        selected = self._resolve_release()
+        manifest_url = (
+            f"{RELEASE_DOWNLOAD_BASE_URL}/{selected.tag}/manifest.json"
+        )
+        request = self._request(manifest_url, "application/json")
         response = self._open(request)
         try:
             with response:
@@ -131,9 +151,19 @@ class UrlDownloader:
                 if len(raw) > MAX_MANIFEST_BYTES:
                     raise UpdateError("release manifest is too large")
                 try:
-                    return parse_manifest(raw)
+                    manifest = parse_manifest(raw)
                 except ValueError:
                     raise UpdateError("release manifest is invalid") from None
+                if (
+                    manifest.version != selected.tag[len(_CLI_RELEASE_TAG_PREFIX) :]
+                    or manifest.version_tuple != selected.version_tuple
+                ):
+                    raise UpdateError(
+                        "release manifest version does not match its release tag"
+                    )
+            self._selected_release = selected
+            self._selected_manifest = manifest
+            return manifest
         except UpdateError:
             raise
         except (TimeoutError, OSError, http.client.HTTPException):
@@ -144,6 +174,12 @@ class UrlDownloader:
     def download(self, manifest: Manifest, destination: Path) -> None:
         """Stream an asset to destination while enforcing its size and digest."""
         if (
+            self._selected_release is None
+            or self._selected_manifest is None
+            or manifest is not self._selected_manifest
+        ):
+            raise UpdateError("release manifest does not match the resolved release")
+        if (
             type(manifest.size) is not int
             or manifest.size <= 0
             or manifest.size > MAX_EXECUTABLE_BYTES
@@ -152,7 +188,10 @@ class UrlDownloader:
         if manifest.asset != EXPECTED_ASSET:
             raise UpdateError("release manifest contains an unexpected asset")
 
-        asset_url = f"{LATEST_BASE_URL}/{EXPECTED_ASSET}"
+        asset_url = (
+            f"{RELEASE_DOWNLOAD_BASE_URL}/{self._selected_release.tag}/"
+            f"{EXPECTED_ASSET}"
+        )
         request = self._request(asset_url, "application/octet-stream")
         response = self._open(request)
         try:
@@ -166,6 +205,119 @@ class UrlDownloader:
             raise UpdateError("release asset download failed") from None
         except (AttributeError, TypeError, ValueError):
             raise UpdateError("release server returned a malformed response") from None
+
+    def _resolve_release(self) -> _SelectedRelease:
+        highest: _SelectedRelease | None = None
+        for page in range(1, MAX_RELEASE_PAGES + 1):
+            entries = self._fetch_release_page(page)
+            for entry in entries:
+                candidate = self._validate_release_entry(entry)
+                if candidate is not None and (
+                    highest is None
+                    or candidate.version_tuple > highest.version_tuple
+                ):
+                    highest = candidate
+
+            if len(entries) < RELEASES_PER_PAGE:
+                if highest is None:
+                    raise UpdateError("no eligible immutable CLI release was found")
+                return highest
+
+        raise UpdateError("release listing exceeded the pagination limit")
+
+    def _fetch_release_page(self, page: int) -> list[object]:
+        query = urllib.parse.urlencode(
+            {"per_page": RELEASES_PER_PAGE, "page": page}
+        )
+        request = self._request(
+            f"{RELEASES_API_URL}?{query}", "application/vnd.github+json"
+        )
+        response = self._open(request)
+        try:
+            with response:
+                self._require_https(response.geturl())
+                raw = response.read(MAX_RELEASE_PAGE_BYTES + 1)
+                if not isinstance(raw, bytes):
+                    raise UpdateError("release server returned a malformed response")
+                if len(raw) > MAX_RELEASE_PAGE_BYTES:
+                    raise UpdateError("release metadata page is too large")
+                try:
+                    parsed = json.loads(
+                        raw,
+                        object_pairs_hook=_object_from_unique_pairs,
+                        parse_constant=_reject_json_constant,
+                    )
+                except (
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                    RecursionError,
+                    TypeError,
+                    ValueError,
+                ):
+                    raise UpdateError("release metadata is invalid") from None
+                if not isinstance(parsed, list) or len(parsed) > RELEASES_PER_PAGE:
+                    raise UpdateError("release metadata is invalid")
+                return parsed
+        except UpdateError:
+            raise
+        except (TimeoutError, OSError, http.client.HTTPException):
+            raise UpdateError("release metadata download failed") from None
+        except (AttributeError, TypeError, ValueError):
+            raise UpdateError("release server returned a malformed response") from None
+
+    @staticmethod
+    def _validate_release_entry(entry: object) -> _SelectedRelease | None:
+        if not isinstance(entry, dict) or any(
+            field not in entry
+            for field in ("tag_name", "draft", "prerelease", "immutable", "assets")
+        ):
+            raise UpdateError("release metadata is invalid")
+
+        tag = entry["tag_name"]
+        draft = entry["draft"]
+        prerelease = entry["prerelease"]
+        immutable = entry["immutable"]
+        assets = entry["assets"]
+        if (
+            not isinstance(tag, str)
+            or type(draft) is not bool
+            or type(prerelease) is not bool
+            or type(immutable) is not bool
+            or not isinstance(assets, list)
+        ):
+            raise UpdateError("release metadata is invalid")
+
+        asset_names: list[str] = []
+        for asset in assets:
+            if (
+                not isinstance(asset, dict)
+                or "name" not in asset
+                or not isinstance(asset["name"], str)
+            ):
+                raise UpdateError("release metadata is invalid")
+            asset_names.append(asset["name"])
+
+        if not tag.startswith(_CLI_RELEASE_TAG_PREFIX):
+            return None
+
+        try:
+            version = tag[len(_CLI_RELEASE_TAG_PREFIX) :]
+            version_tuple = parse_version(version)
+        except ValueError:
+            raise UpdateError("matching CLI release metadata is invalid") from None
+        if version != ".".join(str(component) for component in version_tuple):
+            raise UpdateError("matching CLI release metadata is invalid")
+
+        if (
+            draft
+            or prerelease
+            or not immutable
+            or len(asset_names) != 2
+            or set(asset_names) != {"manifest.json", EXPECTED_ASSET}
+        ):
+            raise UpdateError("matching CLI release metadata is invalid")
+
+        return _SelectedRelease(tag=tag, version_tuple=version_tuple)
 
     @staticmethod
     def _stream_verified(
@@ -486,6 +638,10 @@ def _object_from_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, obje
     return document
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
 def parse_version(value: str) -> tuple[int, int, int]:
     """Parse a strict three-component numeric version."""
     if not isinstance(value, str):
@@ -515,9 +671,16 @@ def parse_manifest(raw: bytes) -> Manifest:
 
     try:
         document = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=_object_from_unique_pairs
+            raw.decode("utf-8"),
+            object_pairs_hook=_object_from_unique_pairs,
+            parse_constant=_reject_json_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        ValueError,
+    ) as exc:
         raise ValueError("manifest is not valid UTF-8 JSON") from exc
     if not isinstance(document, dict):
         raise ValueError("manifest must be a JSON object")
