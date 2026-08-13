@@ -35,7 +35,11 @@ class VksDiscoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             executable = Path(temporary_directory) / "vks.exe"
             executable.touch()
-            environment = {"HOME": temporary_directory, "VKS_PATH": "~/vks.exe"}
+            environment = {
+                "HOME": temporary_directory,
+                "USERPROFILE": temporary_directory,
+                "VKS_PATH": "~/vks.exe",
+            }
 
             with patch.dict(os.environ, environment, clear=True):
                 self.assertEqual(vks.find_vks(), str(executable.resolve()))
