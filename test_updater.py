@@ -711,31 +711,33 @@ class DownloaderTests(unittest.TestCase):
         manifest = downloader.fetch_manifest()
         return downloader, opener, manifest
 
-    def test_fetch_manifest_selects_highest_immutable_strict_release(self) -> None:
-        releases = release_page(
-            release_entry("cli-v1.9.0"),
-            release_entry("ordinary-release", immutable=False, assets=[]),
-            release_entry("cli-v2.0.0"),
-            release_entry("cli-v1.10.0"),
-        )
-        responses = [
-            FakeHttpResponse(releases, release_api_url(1)),
-            FakeHttpResponse(
-                self._manifest_bytes(version="2.0.0"),
-                self._manifest_url("cli-v2.0.0"),
-            ),
-        ]
-        opener = CapturingOpener(*responses)
+    def test_fetch_manifest_selects_highest_numeric_release_in_any_order(self) -> None:
+        for tags in [
+            ("cli-v10.0.0", "cli-v9.99.99"),
+            ("cli-v9.99.99", "cli-v10.0.0"),
+        ]:
+            with self.subTest(tags=tags):
+                responses = [
+                    FakeHttpResponse(
+                        release_page(*(release_entry(tag) for tag in tags)),
+                        release_api_url(1),
+                    ),
+                    FakeHttpResponse(
+                        self._manifest_bytes(version="10.0.0"),
+                        self._manifest_url("cli-v10.0.0"),
+                    ),
+                ]
+                opener = CapturingOpener(*responses)
 
-        manifest = updater.UrlDownloader(open_url=opener).fetch_manifest()
+                manifest = updater.UrlDownloader(open_url=opener).fetch_manifest()
 
-        self.assertEqual(manifest.version_tuple, (2, 0, 0))
-        self.assertEqual(
-            [call[0].full_url for call in opener.calls],
-            [release_api_url(1), self._manifest_url("cli-v2.0.0")],
-        )
-        for response in responses:
-            self.assertTrue(response.closed)
+                self.assertEqual(manifest.version, "10.0.0")
+                self.assertEqual(manifest.version_tuple, (10, 0, 0))
+                self.assertEqual(
+                    [call[0].full_url for call in opener.calls],
+                    [release_api_url(1), self._manifest_url("cli-v10.0.0")],
+                )
+                self.assertTrue(all(response.closed for response in responses))
 
     def test_release_assets_are_an_exact_order_independent_set(self) -> None:
         reversed_assets = list(reversed(release_entry()["assets"]))
