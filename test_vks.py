@@ -226,6 +226,49 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         production.assert_called_once_with()
         instance.ensure.assert_called_once_with(managed)
 
+    def test_managed_file_link_fails_before_constructing_the_updater(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "external.exe"
+            external.touch()
+            managed = root / "tools" / "vks.exe"
+            managed.parent.mkdir()
+            try:
+                managed.symlink_to(external)
+            except OSError as exc:
+                self.skipTest(f"file links are unavailable: {exc}")
+
+            result, production, probe = self._ensure(
+                managed, {}, platform_name="nt", usable=True
+            )
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertIsNone(result.executable)
+            production.assert_not_called()
+            probe.assert_not_called()
+
+    def test_managed_directory_link_fails_before_constructing_the_updater(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external_directory = root / "external"
+            external_directory.mkdir()
+            (external_directory / "vks.exe").touch()
+            managed_directory = root / "tools"
+            try:
+                managed_directory.symlink_to(external_directory, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory links are unavailable: {exc}")
+            managed = managed_directory / "vks.exe"
+
+            result, production, probe = self._ensure(
+                managed, {}, platform_name="nt", usable=True
+            )
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertIsNone(result.executable)
+            production.assert_not_called()
+            probe.assert_not_called()
+
     def test_custom_vks_path_skips_managed_network_update(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             external = Path(temporary_directory) / "external.exe"
@@ -310,26 +353,49 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
     def test_non_windows_skips_when_managed_cli_is_usable(self) -> None:
         managed = Path("managed/tools/vks.exe").resolve()
 
-        result, production, probe = self._ensure(
-            managed, {}, platform_name="posix", usable=True
-        )
+        with patch.object(vks, "find_vks", return_value=str(managed)) as find_vks:
+            result, production, probe = self._ensure(
+                managed, {}, platform_name="posix", usable=True
+            )
 
         self.assertEqual(result.state, updater.UpdateState.SKIPPED)
         self.assertEqual(result.executable, managed)
         production.assert_not_called()
         probe.assert_called_once_with(managed)
+        find_vks.assert_called_once_with()
 
-    def test_non_windows_fails_when_managed_cli_is_not_usable(self) -> None:
+    def test_non_windows_uses_a_valid_cli_from_the_normal_locator(self) -> None:
+        managed = Path("managed/tools/vks.exe").resolve()
+        external = Path("path/vks").resolve()
+
+        with patch.object(vks, "find_vks", return_value=str(external)) as find_vks:
+            result, production, probe = self._ensure(
+                managed, {}, platform_name="posix", usable=True
+            )
+
+        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+        self.assertEqual(result.executable, external)
+        production.assert_not_called()
+        probe.assert_called_once_with(external)
+        find_vks.assert_called_once_with()
+
+    def test_non_windows_fails_when_the_normal_locator_finds_no_cli(self) -> None:
         managed = Path("managed/tools/vks.exe").resolve()
 
-        result, production, probe = self._ensure(
-            managed, {}, platform_name="posix", usable=False
-        )
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(vks, "find_vks", side_effect=FileNotFoundError) as find_vks,
+            patch.object(updater.CliUpdater, "production") as production,
+            patch.object(updater, "_probe_cli") as probe,
+        ):
+            result = updater.ensure_managed_cli(platform_name="posix")
 
         self.assertEqual(result.state, updater.UpdateState.FAILED)
         self.assertIsNone(result.executable)
         production.assert_not_called()
-        probe.assert_called_once_with(managed)
+        probe.assert_not_called()
+        find_vks.assert_called_once_with()
 
     def test_unexpected_updater_error_uses_fresh_probe_and_sanitized_fallback(self) -> None:
         managed = Path("managed/tools/vks.exe").resolve()
@@ -392,13 +458,15 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         managed_path.assert_called_once_with()
         probe.assert_not_called()
 
-    def test_managed_path_resolve_error_falls_back_after_fresh_probe(self) -> None:
+    def test_managed_path_normalization_error_falls_back_after_fresh_probe(self) -> None:
         managed = Path("managed/tools/vks.exe")
-        secret = "secret managed resolve detail"
+        secret = "secret managed normalization detail"
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(vks, "managed_vks_path", return_value=managed),
-            patch.object(Path, "resolve", side_effect=RuntimeError(secret)),
+            patch.object(
+                updater, "_lexical_absolute_path", side_effect=RuntimeError(secret)
+            ),
             patch.object(updater, "_probe_cli", return_value=True) as probe,
         ):
             result = self.assert_sanitized_result(
@@ -501,6 +569,7 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(vks, "managed_vks_path", return_value=managed),
+            patch.object(vks, "find_vks", return_value=str(managed)),
             patch.object(
                 updater, "_probe_cli", side_effect=[RuntimeError(secret), False]
             ) as probe,

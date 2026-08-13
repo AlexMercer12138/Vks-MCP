@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -456,13 +457,15 @@ class CliUpdater:
         )
 
     def ensure(self, managed_path: Path) -> UpdateResult:
-        managed_path = Path(managed_path)
+        managed_path = _lexical_absolute_path(managed_path)
         staged_path: Path | None = None
         original_version: tuple[int, int, int] | None = None
         try:
             managed_path.parent.mkdir(parents=True, exist_ok=True)
+            _require_safe_managed_target(managed_path)
             with self._lock_factory(managed_path.parent):
                 try:
+                    _require_safe_managed_target(managed_path)
                     original_version = self._probe(managed_path)
                     manifest = self._downloader.fetch_manifest()
                     if (
@@ -471,6 +474,7 @@ class CliUpdater:
                     ):
                         return UpdateResult(UpdateState.CURRENT, managed_path)
 
+                    _require_safe_managed_target(managed_path)
                     descriptor, staged_name = tempfile.mkstemp(
                         prefix=".vks.", suffix=".tmp", dir=managed_path.parent
                     )
@@ -482,6 +486,7 @@ class CliUpdater:
                             "downloaded CLI version does not match release"
                         )
 
+                    _require_safe_managed_target(managed_path)
                     self._replace(staged_path, managed_path)
                     return UpdateResult(UpdateState.UPDATED, managed_path)
                 finally:
@@ -491,6 +496,14 @@ class CliUpdater:
                         except OSError:
                             pass
         except (UpdateError, OSError):
+            try:
+                _require_safe_managed_target(managed_path)
+            except (UpdateError, OSError):
+                return UpdateResult(
+                    UpdateState.FAILED,
+                    None,
+                    "Managed CLI path is not safe to update",
+                )
             if self._probe(managed_path) is not None:
                 return UpdateResult(
                     UpdateState.FALLBACK,
@@ -542,14 +555,39 @@ def _probe_cli(executable: Path) -> bool:
     return _probe_version(executable, subprocess.run) is not None
 
 
+def _lexical_absolute_path(value: str | os.PathLike[str]) -> Path:
+    return Path(os.path.abspath(os.path.normpath(os.fspath(value))))
+
+
 def _expanded_path(value: str) -> Path:
-    return Path(os.path.expandvars(os.path.expanduser(value))).resolve()
+    return _lexical_absolute_path(os.path.expandvars(os.path.expanduser(value)))
 
 
 def _same_path(left: Path, right: Path) -> bool:
-    return os.path.normcase(str(left.resolve())) == os.path.normcase(
-        str(right.resolve())
+    return os.path.normcase(str(_lexical_absolute_path(left))) == os.path.normcase(
+        str(_lexical_absolute_path(right))
     )
+
+
+def _path_is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if is_junction is not None and is_junction():
+        return True
+    try:
+        attributes = getattr(path.stat(follow_symlinks=False), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return False
+    reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(attributes & reparse_attribute)
+
+
+def _require_safe_managed_target(managed_path: Path) -> None:
+    if _path_is_link_or_reparse(managed_path.parent) or _path_is_link_or_reparse(
+        managed_path
+    ):
+        raise UpdateError("managed CLI path must not contain links or reparse points")
 
 
 def _unavailable_result(message: str) -> UpdateResult:
@@ -586,15 +624,26 @@ def _ensure_managed_cli(
         )
 
     if effective_platform != "nt":
-        if _probe_cli(managed_path):
+        try:
+            located_path = _lexical_absolute_path(vks.find_vks())
+        except FileNotFoundError:
+            return _unavailable_result(
+                "Managed CLI updates are only available on Windows and no usable "
+                "CLI is available"
+            )
+        try:
+            usable = _probe_cli(located_path)
+        except Exception:
+            return _internal_failure_result(located_path)
+        if usable:
             return UpdateResult(
                 UpdateState.SKIPPED,
-                managed_path,
+                located_path,
                 "Managed CLI updates are only available on Windows",
             )
         return _unavailable_result(
-            "Managed CLI updates are only available on Windows and no usable "
-            "managed CLI is available"
+            "Managed CLI updates are only available on Windows and the located "
+            "CLI is not usable"
         )
 
     return CliUpdater.production().ensure(managed_path)
@@ -611,18 +660,22 @@ def ensure_managed_cli(*, platform_name: str | None = None) -> UpdateResult:
         managed_path = candidate
         configured_path = os.environ.get("VKS_PATH")
         managed_mode_confirmed = configured_path is None
-        resolved_managed_path = managed_path.resolve()
+        lexical_managed_path = _lexical_absolute_path(managed_path)
         if configured_path is not None:
             external_path = _expanded_path(configured_path)
-            if not _same_path(external_path, resolved_managed_path):
+            if not _same_path(external_path, lexical_managed_path):
                 if external_path.is_file():
                     return UpdateResult(UpdateState.SKIPPED, external_path)
                 return _unavailable_result(
                     "Configured VKS_PATH does not point to a usable CLI"
                 )
             managed_mode_confirmed = True
+        try:
+            _require_safe_managed_target(lexical_managed_path)
+        except (UpdateError, OSError):
+            return _unavailable_result("Managed CLI path is not safe to update")
         return _ensure_managed_cli(
-            resolved_managed_path, platform_name=platform_name
+            lexical_managed_path, platform_name=platform_name
         )
     except Exception:
         fallback_path = managed_path if managed_mode_confirmed else None

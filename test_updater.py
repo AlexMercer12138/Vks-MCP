@@ -1535,6 +1535,87 @@ class CliUpdaterTests(unittest.TestCase):
                 },
             )
 
+    def test_managed_file_link_is_rejected_before_network_or_replacement(self) -> None:
+        release = b"new cli"
+        downloader = FakeDownloader(make_manifest("1.1.0", release), release)
+        runner = ContentVersionRunner({b"external cli": "1.0.0", release: "1.1.0"})
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "external.exe"
+            external.write_bytes(b"external cli")
+            managed = root / "tools" / "vks.exe"
+            managed.parent.mkdir()
+            try:
+                managed.symlink_to(external)
+            except OSError as exc:
+                self.skipTest(f"file links are unavailable: {exc}")
+
+            result = self._updater(downloader, runner).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertIsNone(result.executable)
+            self.assertTrue(managed.is_symlink())
+            self.assertEqual(external.read_bytes(), b"external cli")
+            self.assertEqual(downloader.fetch_count, 0)
+
+    def test_managed_directory_link_is_rejected_before_network_or_replacement(self) -> None:
+        release = b"new cli"
+        downloader = FakeDownloader(make_manifest("1.1.0", release), release)
+        runner = ContentVersionRunner({b"external cli": "1.0.0", release: "1.1.0"})
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external_directory = root / "external"
+            external_directory.mkdir()
+            external = external_directory / "vks.exe"
+            external.write_bytes(b"external cli")
+            managed_directory = root / "tools"
+            try:
+                managed_directory.symlink_to(external_directory, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"directory links are unavailable: {exc}")
+            managed = managed_directory / "vks.exe"
+
+            result = self._updater(downloader, runner).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertIsNone(result.executable)
+            self.assertTrue(managed_directory.is_symlink())
+            self.assertEqual(external.read_bytes(), b"external cli")
+            self.assertEqual(downloader.fetch_count, 0)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows directory junctions")
+    def test_managed_directory_junction_is_rejected_before_network(self) -> None:
+        release = b"new cli"
+        downloader = FakeDownloader(make_manifest("1.1.0", release), release)
+        runner = ContentVersionRunner({b"external cli": "1.0.0", release: "1.1.0"})
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external_directory = root / "external"
+            external_directory.mkdir()
+            external = external_directory / "vks.exe"
+            external.write_bytes(b"external cli")
+            managed_directory = root / "tools"
+            junction = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(managed_directory), str(external_directory)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if junction.returncode != 0:
+                self.skipTest("directory junctions are unavailable")
+            managed = managed_directory / "vks.exe"
+
+            result = self._updater(downloader, runner).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertIsNone(result.executable)
+            self.assertTrue(managed_directory.is_junction())
+            self.assertEqual(external.read_bytes(), b"external cli")
+            self.assertEqual(downloader.fetch_count, 0)
+
     def test_equal_or_newer_valid_local_is_current_without_downloading(self) -> None:
         cases = [("1.2.3", "1.2.3"), ("2.0.0", "1.9.0")]
 
