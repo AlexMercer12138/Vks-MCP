@@ -1472,6 +1472,108 @@ class CliUpdaterTests(unittest.TestCase):
                 with self.assertRaises(AttributeError):
                     result.message = "changed"
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows handle ownership")
+    def test_staging_creation_closes_handle_once_when_conversion_fails(
+        self,
+    ) -> None:
+        directory_handle = 101
+        staging_handle = 202
+        closed_handles: list[int] = []
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            staged_path = directory / ".vks.test.tmp"
+            with (
+                patch.object(
+                    updater,
+                    "_open_pinned_windows_directory",
+                    return_value=directory_handle,
+                ),
+                patch.object(
+                    updater,
+                    "_create_windows_staging_file",
+                    return_value=(staged_path, staging_handle),
+                ),
+                patch.object(
+                    updater._msvcrt,
+                    "open_osfhandle",
+                    side_effect=OSError("conversion failed"),
+                ),
+                patch.object(
+                    updater,
+                    "_close_windows_handle",
+                    side_effect=closed_handles.append,
+                ),
+            ):
+                with self.assertRaisesRegex(OSError, "conversion failed"):
+                    updater._WindowsStagingFile(directory)
+
+        self.assertEqual(closed_handles.count(staging_handle), 1)
+        self.assertEqual(closed_handles.count(directory_handle), 1)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows handle ownership")
+    def test_probe_transition_closes_reopened_handle_when_disposition_fails(
+        self,
+    ) -> None:
+        staged = object.__new__(updater._WindowsStagingFile)
+        staged._phase = "download"
+        staged._delete_pending = True
+        reopened_handle = 202
+        closed_handles: list[int] = []
+
+        with (
+            patch.object(
+                updater._WindowsStagingFile,
+                "_reopen_checked_handle",
+                return_value=reopened_handle,
+            ),
+            patch.object(
+                updater._WindowsStagingFile,
+                "_native_handle",
+                return_value=101,
+            ),
+            patch.object(
+                updater._WindowsStagingFile,
+                "_descriptor_for_handle",
+                return_value=303,
+            ) as descriptor_for_handle,
+            patch.object(
+                updater,
+                "_set_windows_delete_disposition",
+                side_effect=OSError("disposition failed"),
+            ),
+            patch.object(
+                updater,
+                "_close_windows_handle",
+                side_effect=closed_handles.append,
+            ),
+        ):
+            with self.assertRaisesRegex(OSError, "disposition failed"):
+                staged._move_to_probe_handle()
+
+        descriptor_for_handle.assert_not_called()
+        self.assertEqual(closed_handles, [reopened_handle])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows handle ownership")
+    def test_descriptor_transfer_closes_new_descriptor_when_old_close_fails(
+        self,
+    ) -> None:
+        staged = object.__new__(updater._WindowsStagingFile)
+        staged._descriptor = 101
+        closed_descriptors: list[int] = []
+
+        def failing_close(descriptor: int) -> None:
+            closed_descriptors.append(descriptor)
+            if descriptor == 101:
+                raise OSError("current descriptor close failed")
+
+        with patch.object(updater.os, "close", side_effect=failing_close):
+            with self.assertRaisesRegex(OSError, "current descriptor close failed"):
+                staged._replace_descriptor(202)
+
+        self.assertEqual(closed_descriptors, [101, 202])
+        self.assertIsNone(staged._descriptor)
+
     def test_initial_install_is_locked_probed_and_atomically_replaced(self) -> None:
         binary = b"new cli"
         manifest = make_manifest("1.2.3", binary)

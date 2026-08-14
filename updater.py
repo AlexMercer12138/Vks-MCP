@@ -575,10 +575,11 @@ class _WindowsStagingFile:
         try:
             self._directory_handle = _open_pinned_windows_directory(directory)
             self.path, handle = _create_windows_staging_file(directory)
-            self._descriptor = self._descriptor_for_handle(
-                handle, writable=True
-            )
+            staging_handle = handle
             handle = None
+            self._descriptor = self._descriptor_for_handle(
+                staging_handle, writable=True
+            )
             _set_windows_delete_disposition(self._native_handle(), True)
             self._delete_pending = True
             self._identity = _windows_file_identity(self._native_handle())
@@ -695,11 +696,14 @@ class _WindowsStagingFile:
                     _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
                 ),
             )
-            intermediate_descriptor = self._descriptor_for_handle(intermediate)
-            _set_windows_delete_disposition(self._native_handle(), False)
+            try:
+                _set_windows_delete_disposition(self._native_handle(), False)
+            except Exception:
+                _close_windows_handle(intermediate)
+                raise
             self._delete_pending = False
-            self._close_file_handle()
-            self._descriptor = intermediate_descriptor
+            intermediate_descriptor = self._descriptor_for_handle(intermediate)
+            self._replace_descriptor(intermediate_descriptor)
             self._phase = "transition"
 
         if self._phase != "transition":
@@ -714,8 +718,7 @@ class _WindowsStagingFile:
             _close_windows_handle(replacement)
             raise
         replacement_descriptor = self._descriptor_for_handle(replacement)
-        self._close_file_handle()
-        self._descriptor = replacement_descriptor
+        self._replace_descriptor(replacement_descriptor)
         self._phase = "probe"
 
     def _move_to_install_handle(self) -> None:
@@ -728,16 +731,14 @@ class _WindowsStagingFile:
             share=_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
         )
         intermediate_descriptor = self._descriptor_for_handle(intermediate)
-        self._close_file_handle()
-        self._descriptor = intermediate_descriptor
+        self._replace_descriptor(intermediate_descriptor)
 
         replacement = self._reopen_checked_handle(
             access=_GENERIC_READ | _DELETE,
             share=_FILE_SHARE_READ,
         )
         replacement_descriptor = self._descriptor_for_handle(replacement)
-        self._close_file_handle()
-        self._descriptor = replacement_descriptor
+        self._replace_descriptor(replacement_descriptor)
         self._phase = "install"
 
     def _reopen_checked_handle(self, *, access: int, share: int) -> int:
@@ -831,6 +832,17 @@ class _WindowsStagingFile:
 
     def _has_open_file(self) -> bool:
         return self._descriptor is not None
+
+    def _replace_descriptor(self, replacement: int) -> None:
+        try:
+            self._close_file_handle()
+        except Exception:
+            try:
+                os.close(replacement)
+            except OSError:
+                pass
+            raise
+        self._descriptor = replacement
 
     def _close_file_handle(self) -> None:
         if self._descriptor is not None:
