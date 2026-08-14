@@ -696,13 +696,17 @@ class _WindowsStagingFile:
                     _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
                 ),
             )
+            # Keep deletion armed until the reopened handle has one clear owner.
+            intermediate_descriptor = self._descriptor_for_handle(intermediate)
             try:
                 _set_windows_delete_disposition(self._native_handle(), False)
             except Exception:
-                _close_windows_handle(intermediate)
+                try:
+                    os.close(intermediate_descriptor)
+                except OSError:
+                    pass
                 raise
             self._delete_pending = False
-            intermediate_descriptor = self._descriptor_for_handle(intermediate)
             self._replace_descriptor(intermediate_descriptor)
             self._phase = "transition"
 

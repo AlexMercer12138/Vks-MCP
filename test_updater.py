@@ -1512,7 +1512,7 @@ class CliUpdaterTests(unittest.TestCase):
         self.assertEqual(closed_handles.count(directory_handle), 1)
 
     @unittest.skipUnless(os.name == "nt", "requires Windows handle ownership")
-    def test_probe_transition_closes_reopened_handle_when_disposition_fails(
+    def test_probe_transition_closes_descriptor_when_disposition_fails(
         self,
     ) -> None:
         staged = object.__new__(updater._WindowsStagingFile)
@@ -1520,6 +1520,7 @@ class CliUpdaterTests(unittest.TestCase):
         staged._delete_pending = True
         reopened_handle = 202
         closed_handles: list[int] = []
+        closed_descriptors: list[int] = []
 
         with (
             patch.object(
@@ -1547,12 +1548,40 @@ class CliUpdaterTests(unittest.TestCase):
                 "_close_windows_handle",
                 side_effect=closed_handles.append,
             ),
+            patch.object(
+                updater.os,
+                "close",
+                side_effect=closed_descriptors.append,
+            ),
         ):
             with self.assertRaisesRegex(OSError, "disposition failed"):
                 staged._move_to_probe_handle()
 
-        descriptor_for_handle.assert_not_called()
-        self.assertEqual(closed_handles, [reopened_handle])
+        descriptor_for_handle.assert_called_once_with(reopened_handle)
+        self.assertEqual(closed_descriptors, [303])
+        self.assertEqual(closed_handles, [])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows handle ownership")
+    def test_probe_conversion_failure_does_not_orphan_staging_path(self) -> None:
+        release = b"verified release"
+        manifest = make_manifest("1.2.3", release)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            staged = updater._WindowsStagingFile(Path(temporary_directory))
+            staged_path = staged.path
+            self.assertIsNotNone(staged_path)
+            staged.write_bytes(release)
+
+            with patch.object(
+                updater._msvcrt,
+                "open_osfhandle",
+                side_effect=OSError("conversion failed"),
+            ):
+                with self.assertRaisesRegex(OSError, "conversion failed"):
+                    staged.prepare_probe(manifest)
+                staged.close()
+
+            self.assertFalse(staged_path.exists())
 
     @unittest.skipUnless(os.name == "nt", "requires Windows handle ownership")
     def test_descriptor_transfer_closes_new_descriptor_when_old_close_fails(
