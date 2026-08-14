@@ -1535,6 +1535,26 @@ class CliUpdaterTests(unittest.TestCase):
                 },
             )
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows UTF-16 paths")
+    def test_initial_install_supports_non_bmp_managed_path(self) -> None:
+        release = b"verified release"
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            managed = (
+                Path(temporary_directory)
+                / "\U0001f600\U0001f642"
+                / "tools"
+                / "vks.exe"
+            )
+
+            result = self._updater(
+                FakeDownloader(make_manifest("1.2.3", release), release),
+                ContentVersionRunner({release: "1.2.3"}),
+            ).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.UPDATED)
+            self.assertEqual(managed.read_bytes(), release)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows sharing semantics")
     def test_download_cannot_replace_staging_with_an_external_hard_link(
         self,
@@ -1569,6 +1589,42 @@ class CliUpdaterTests(unittest.TestCase):
             self.assertEqual(result.state, updater.UpdateState.FAILED)
             self.assertFalse(managed.exists())
             self.assertEqual(external.read_bytes(), external_bytes)
+            self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows hard links")
+    def test_download_cannot_publish_staging_bytes_through_an_external_hard_link(
+        self,
+    ) -> None:
+        release = b"verified release"
+
+        class ExternalHardLinkDownloader(FakeDownloader):
+            def __init__(self, external: Path) -> None:
+                super().__init__(make_manifest("1.2.3", release), release)
+                self.external = external
+                self.link_attempted = False
+
+            def download(
+                self, manifest: updater.Manifest, destination: Path
+            ) -> None:
+                self.link_attempted = True
+                os.link(destination, self.external)
+                super().download(manifest, destination)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "outside-tools.exe"
+            managed = root / "tools" / "vks.exe"
+            downloader = ExternalHardLinkDownloader(external)
+
+            result = self._updater(
+                downloader,
+                ContentVersionRunner({release: "1.2.3"}),
+            ).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertTrue(downloader.link_attempted)
+            self.assertFalse(managed.exists())
+            self.assertFalse(external.exists())
             self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])
 
     @unittest.skipUnless(os.name == "nt", "requires Windows sharing semantics")
@@ -1611,6 +1667,59 @@ class CliUpdaterTests(unittest.TestCase):
             self.assertEqual(external.read_bytes(), attacker)
             self.assertEqual(swap_blocked, [True])
             self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows sharing semantics")
+    def test_probe_rejects_path_swapped_during_handle_transition(self) -> None:
+        release = b"verified release"
+        attacker = b"unverified executable"
+        executed_contents: list[bytes] = []
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "external.exe"
+            external.write_bytes(attacker)
+            managed = root / "tools" / "vks.exe"
+            original_reopen = updater._reopen_windows_handle
+            reopen_count = 0
+
+            def swapping_reopen(
+                handle: int, *, access: int, share: int, flags: int
+            ) -> int:
+                nonlocal reopen_count
+                reopen_count += 1
+                if reopen_count == 2:
+                    staged_paths = list(managed.parent.glob(".vks.*.tmp"))
+                    self.assertEqual(len(staged_paths), 1)
+                    staged_paths[0].unlink()
+                    os.link(external, staged_paths[0])
+                return original_reopen(
+                    handle, access=access, share=share, flags=flags
+                )
+
+            def recording_runner(args: list[str], **options: object) -> object:
+                content = Path(args[0]).read_bytes()
+                executed_contents.append(content)
+                version = "1.2.3" if content == release else "9.9.9"
+                return SimpleNamespace(
+                    returncode=0, stdout=f"{version}\n", stderr=""
+                )
+
+            with patch.object(
+                updater, "_reopen_windows_handle", side_effect=swapping_reopen
+            ):
+                result = updater.CliUpdater(
+                    downloader=FakeDownloader(
+                        make_manifest("1.2.3", release), release
+                    ),
+                    process_runner=recording_runner,
+                    lock_factory=RecordingLockFactory([]),
+                    replace=os.replace,
+                ).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertNotIn(attacker, executed_contents)
+            self.assertFalse(managed.exists())
+            self.assertEqual(external.read_bytes(), attacker)
 
     def test_managed_file_link_is_rejected_before_network_or_replacement(self) -> None:
         release = b"new cli"

@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import tempfile
@@ -81,6 +82,13 @@ if os.name == "nt":
         wintypes.DWORD,
     ]
     _kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.ReOpenFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    _kernel32.ReOpenFile.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
 else:
@@ -120,9 +128,11 @@ _FILE_READ_ATTRIBUTES = 0x0080
 _FILE_SHARE_READ = 0x00000001
 _FILE_SHARE_WRITE = 0x00000002
 _FILE_SHARE_DELETE = 0x00000004
+_CREATE_NEW = 1
 _OPEN_EXISTING = 3
 _OPEN_ALWAYS = 4
 _FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_FILE_ATTRIBUTE_TEMPORARY = 0x00000100
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
@@ -530,6 +540,10 @@ class _PathStagingFile:
         self.path = Path(staged_name)
         self._replace = replace
 
+    @property
+    def download_destination(self) -> Path:
+        return self.path
+
     def prepare_probe(self, manifest: Manifest) -> None:
         pass
 
@@ -550,35 +564,30 @@ class _WindowsStagingFile:
         self.path: Path | None = None
         self._directory = directory
         self._directory_handle: int | None = None
-        self._handle: int | None = None
         self._descriptor: int | None = None
         self._identity: tuple[int, int, int] | None = None
         self._phase = "download"
         self._manifest: Manifest | None = None
         self._installed = False
+        self._delete_pending = False
 
-        descriptor: int | None = None
+        handle: int | None = None
         try:
             self._directory_handle = _open_pinned_windows_directory(directory)
-            descriptor, staged_name = tempfile.mkstemp(
-                prefix=".vks.", suffix=".tmp", dir=directory
+            self.path, handle = _create_windows_staging_file(directory)
+            self._descriptor = self._descriptor_for_handle(
+                handle, writable=True
             )
-            self.path = Path(staged_name)
-            self._handle = self._open_checked_handle(
-                access=_GENERIC_READ,
-                share=_FILE_SHARE_READ | _FILE_SHARE_WRITE,
-                expected_identity=None,
-            )
-            self._identity = _windows_file_identity(self._handle)
-            if _windows_file_link_count(self._handle) != 1:
+            handle = None
+            _set_windows_delete_disposition(self._native_handle(), True)
+            self._delete_pending = True
+            self._identity = _windows_file_identity(self._native_handle())
+            if _windows_file_link_count(self._native_handle()) != 0:
                 raise UpdateError("managed CLI staging path must not be a hard link")
         except Exception:
-            if self._handle is not None:
-                _close_windows_handle(self._handle)
-                self._handle = None
-            if descriptor is not None:
-                os.close(descriptor)
-                descriptor = None
+            if handle is not None:
+                _close_windows_handle(handle)
+            self._close_file_handle()
             if self.path is not None:
                 try:
                     self.path.unlink(missing_ok=True)
@@ -588,13 +597,50 @@ class _WindowsStagingFile:
                 _close_windows_handle(self._directory_handle)
                 self._directory_handle = None
             raise
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
+
+    @property
+    def download_destination(self) -> "_WindowsStagingFile":
+        return self
+
+    def __fspath__(self) -> str:
+        if self.path is None:
+            raise OSError("managed CLI staging path is unavailable")
+        return os.fspath(self.path)
+
+    def exists(self) -> bool:
+        return self.path is not None and self.path.exists()
+
+    def unlink(self) -> None:
+        if self.path is None:
+            raise OSError("managed CLI staging path is unavailable")
+        self.path.unlink()
+
+    def open(self, mode: str) -> BinaryIO:
+        if mode != "wb" or self._phase != "download":
+            raise ValueError("managed CLI staging destination is not writable")
+        self._reset_download_stream()
+        if self._descriptor is None:
+            raise OSError("managed CLI staging descriptor is unavailable")
+        return os.fdopen(os.dup(self._descriptor), "wb")
+
+    def write_bytes(self, data: bytes) -> int:
+        if not isinstance(data, bytes) or self._phase != "download":
+            raise ValueError("managed CLI staging destination is not writable")
+        self._reset_download_stream()
+        if self._descriptor is None:
+            raise OSError("managed CLI staging descriptor is unavailable")
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            written = os.write(self._descriptor, view[offset:])
+            if written <= 0:
+                raise OSError("managed CLI staging write failed")
+            offset += written
+        return offset
 
     def prepare_probe(self, manifest: Manifest) -> None:
-        self._move_to_probe_handle()
         self._validate_contents(manifest)
+        self._move_to_probe_handle()
         self._manifest = manifest
 
     def install(self, managed_path: Path) -> None:
@@ -624,11 +670,15 @@ class _WindowsStagingFile:
     def close(self) -> None:
         try:
             if not self._installed and self._has_open_file():
-                try:
-                    self._move_to_install_handle()
-                    _delete_windows_file_by_handle(self._native_handle())
-                except (UpdateError, OSError):
-                    pass
+                if not self._delete_pending:
+                    try:
+                        self._move_to_install_handle()
+                        _set_windows_delete_disposition(
+                            self._native_handle(), True
+                        )
+                        self._delete_pending = True
+                    except (UpdateError, OSError):
+                        pass
         finally:
             try:
                 self._close_file_handle()
@@ -638,13 +688,31 @@ class _WindowsStagingFile:
                     self._directory_handle = None
 
     def _move_to_probe_handle(self) -> None:
-        if self._phase != "download":
+        if self._phase == "download":
+            intermediate = self._reopen_checked_handle(
+                access=_GENERIC_READ,
+                share=(
+                    _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
+                ),
+            )
+            intermediate_descriptor = self._descriptor_for_handle(intermediate)
+            _set_windows_delete_disposition(self._native_handle(), False)
+            self._delete_pending = False
+            self._close_file_handle()
+            self._descriptor = intermediate_descriptor
+            self._phase = "transition"
+
+        if self._phase != "transition":
             return
-        replacement = self._open_checked_handle(
+        replacement = self._reopen_checked_handle(
             access=_GENERIC_READ,
             share=_FILE_SHARE_READ,
-            expected_identity=self._identity,
         )
+        try:
+            self._require_path_identity(replacement)
+        except Exception:
+            _close_windows_handle(replacement)
+            raise
         replacement_descriptor = self._descriptor_for_handle(replacement)
         self._close_file_handle()
         self._descriptor = replacement_descriptor
@@ -655,39 +723,28 @@ class _WindowsStagingFile:
         if self._phase == "install":
             return
 
-        intermediate = self._open_checked_handle(
+        intermediate = self._reopen_checked_handle(
             access=_GENERIC_READ,
             share=_FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE,
-            expected_identity=self._identity,
         )
         intermediate_descriptor = self._descriptor_for_handle(intermediate)
         self._close_file_handle()
         self._descriptor = intermediate_descriptor
 
-        replacement = self._open_checked_handle(
+        replacement = self._reopen_checked_handle(
             access=_GENERIC_READ | _DELETE,
             share=_FILE_SHARE_READ,
-            expected_identity=self._identity,
         )
         replacement_descriptor = self._descriptor_for_handle(replacement)
         self._close_file_handle()
         self._descriptor = replacement_descriptor
         self._phase = "install"
 
-    def _open_checked_handle(
-        self,
-        *,
-        access: int,
-        share: int,
-        expected_identity: tuple[int, int, int] | None,
-    ) -> int:
-        if self.path is None:
-            raise OSError("managed CLI staging path is unavailable")
-        handle = _create_windows_handle(
-            self.path,
+    def _reopen_checked_handle(self, *, access: int, share: int) -> int:
+        handle = _reopen_windows_handle(
+            self._native_handle(),
             access=access,
             share=share,
-            creation=_OPEN_EXISTING,
             flags=0,
         )
         try:
@@ -697,22 +754,55 @@ class _WindowsStagingFile:
             ):
                 raise UpdateError("managed CLI staging path is not a regular file")
             identity = _windows_file_identity(handle)
-            if expected_identity is not None and identity != expected_identity:
+            if self._identity is not None and identity != self._identity:
                 raise UpdateError("managed CLI staging file identity changed")
             return handle
         except Exception:
             _close_windows_handle(handle)
             raise
 
+    def _require_path_identity(self, expected_handle: int) -> None:
+        if self.path is None:
+            raise OSError("managed CLI staging path is unavailable")
+        comparison_handle = _create_windows_handle(
+            self.path,
+            access=_GENERIC_READ,
+            share=_FILE_SHARE_READ,
+            creation=_OPEN_EXISTING,
+            flags=0,
+        )
+        try:
+            attributes = _windows_file_attributes(comparison_handle)
+            if attributes & (
+                _FILE_ATTRIBUTE_DIRECTORY | _FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                raise UpdateError(
+                    "managed CLI staging path is not a regular file"
+                )
+            if _windows_file_identity(
+                comparison_handle
+            ) != _windows_file_identity(expected_handle):
+                raise UpdateError("managed CLI staging file identity changed")
+        finally:
+            _close_windows_handle(comparison_handle)
+
     @staticmethod
-    def _descriptor_for_handle(handle: int) -> int:
+    def _descriptor_for_handle(handle: int, *, writable: bool = False) -> int:
         try:
             return _msvcrt.open_osfhandle(
-                handle, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                handle,
+                (os.O_RDWR if writable else os.O_RDONLY)
+                | getattr(os, "O_BINARY", 0),
             )
         except Exception:
             _close_windows_handle(handle)
             raise
+
+    def _reset_download_stream(self) -> None:
+        if self._descriptor is None:
+            raise OSError("managed CLI staging descriptor is unavailable")
+        os.ftruncate(self._descriptor, 0)
+        os.lseek(self._descriptor, 0, os.SEEK_SET)
 
     def _validate_contents(self, manifest: Manifest) -> None:
         if self._descriptor is None:
@@ -737,12 +827,10 @@ class _WindowsStagingFile:
     def _native_handle(self) -> int:
         if self._descriptor is not None:
             return _msvcrt.get_osfhandle(self._descriptor)
-        if self._handle is not None:
-            return self._handle
         raise OSError("managed CLI staging handle is unavailable")
 
     def _has_open_file(self) -> bool:
-        return self._descriptor is not None or self._handle is not None
+        return self._descriptor is not None
 
     def _close_file_handle(self) -> None:
         if self._descriptor is not None:
@@ -750,11 +838,6 @@ class _WindowsStagingFile:
                 os.close(self._descriptor)
             finally:
                 self._descriptor = None
-        if self._handle is not None:
-            try:
-                _close_windows_handle(self._handle)
-            finally:
-                self._handle = None
 
 
 class CliUpdater:
@@ -805,7 +888,9 @@ class CliUpdater:
                         staged = _WindowsStagingFile(managed_path.parent)
                     else:
                         staged = _PathStagingFile(managed_path.parent, self._replace)
-                    self._downloader.download(manifest, staged.path)
+                    self._downloader.download(
+                        manifest, staged.download_destination
+                    )
                     staged.prepare_probe(manifest)
                     if self._probe(staged.path) != manifest.version_tuple:
                         raise UpdateError(
@@ -942,6 +1027,42 @@ def _create_windows_handle(
     return handle
 
 
+def _create_windows_staging_file(directory: Path) -> tuple[Path, int]:
+    for _ in range(128):
+        path = directory / f".vks.{secrets.token_hex(16)}.tmp"
+        try:
+            handle = _create_windows_handle(
+                path,
+                access=_GENERIC_READ | _GENERIC_WRITE | _DELETE,
+                creation=_CREATE_NEW,
+                flags=_FILE_ATTRIBUTE_TEMPORARY,
+                share=(
+                    _FILE_SHARE_READ | _FILE_SHARE_WRITE | _FILE_SHARE_DELETE
+                ),
+            )
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in (80, 183):
+                continue
+            raise
+        return path, handle
+    raise OSError("could not allocate a managed CLI staging file")
+
+
+def _reopen_windows_handle(
+    handle: int,
+    *,
+    access: int,
+    share: int,
+    flags: int,
+) -> int:
+    if _kernel32 is None:
+        raise OSError("Windows file APIs are unavailable")
+    reopened = _kernel32.ReOpenFile(handle, access, share, flags)
+    if reopened == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return reopened
+
+
 def _close_windows_handle(handle: int) -> None:
     if _kernel32 is not None:
         _kernel32.CloseHandle(handle)
@@ -956,7 +1077,7 @@ def _rename_windows_file_by_handle(handle: int, destination: Path) -> None:
             ("replace_if_exists", wintypes.BOOL),
             ("root_directory", wintypes.HANDLE),
             ("file_name_length", wintypes.DWORD),
-            ("file_name", wintypes.WCHAR * (len(filename) + 1)),
+            ("file_name", wintypes.WCHAR * (len(encoded_name) // 2 + 1)),
         ]
 
     information = _FileRenameInfo()
@@ -973,11 +1094,11 @@ def _rename_windows_file_by_handle(handle: int, destination: Path) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _delete_windows_file_by_handle(handle: int) -> None:
+def _set_windows_delete_disposition(handle: int, delete_file: bool) -> None:
     class _FileDispositionInfo(ctypes.Structure):
         _fields_ = [("delete_file", wintypes.BOOL)]
 
-    information = _FileDispositionInfo(True)
+    information = _FileDispositionInfo(delete_file)
     if not _kernel32.SetFileInformationByHandle(
         handle,
         _FILE_DISPOSITION_INFO_CLASS,
