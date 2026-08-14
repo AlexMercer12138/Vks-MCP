@@ -1535,6 +1535,83 @@ class CliUpdaterTests(unittest.TestCase):
                 },
             )
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows sharing semantics")
+    def test_download_cannot_replace_staging_with_an_external_hard_link(
+        self,
+    ) -> None:
+        external_bytes = b"external file must survive"
+        release = b"verified release"
+
+        class HardLinkSwapDownloader(FakeDownloader):
+            def __init__(self, external: Path) -> None:
+                super().__init__(make_manifest("1.2.3", release), release)
+                self.external = external
+
+            def download(
+                self, manifest: updater.Manifest, destination: Path
+            ) -> None:
+                self.download_destinations.append(destination)
+                destination.unlink()
+                os.link(self.external, destination)
+                destination.write_bytes(self.binary)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "external.exe"
+            external.write_bytes(external_bytes)
+            managed = root / "tools" / "vks.exe"
+            downloader = HardLinkSwapDownloader(external)
+
+            result = self._updater(
+                downloader, ContentVersionRunner({release: "1.2.3"})
+            ).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.FAILED)
+            self.assertFalse(managed.exists())
+            self.assertEqual(external.read_bytes(), external_bytes)
+            self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows sharing semantics")
+    def test_probe_cannot_swap_the_file_object_installed_from_staging(self) -> None:
+        release = b"verified release"
+        attacker = b"different file object"
+        swap_blocked: list[bool] = []
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            external = root / "external.exe"
+            external.write_bytes(attacker)
+            managed = root / "tools" / "vks.exe"
+
+            def swapping_runner(args: list[str], **options: object) -> object:
+                executable = Path(args[0])
+                content = executable.read_bytes()
+                if executable.name.startswith(".vks."):
+                    try:
+                        executable.unlink()
+                        os.link(external, executable)
+                    except OSError:
+                        swap_blocked.append(True)
+                    else:
+                        swap_blocked.append(False)
+                version = "1.2.3" if content == release else "9.9.9"
+                return SimpleNamespace(
+                    returncode=0, stdout=f"{version}\n", stderr=""
+                )
+
+            result = updater.CliUpdater(
+                downloader=FakeDownloader(make_manifest("1.2.3", release), release),
+                process_runner=swapping_runner,
+                lock_factory=RecordingLockFactory([]),
+                replace=os.replace,
+            ).ensure(managed)
+
+            self.assertEqual(result.state, updater.UpdateState.UPDATED)
+            self.assertEqual(managed.read_bytes(), release)
+            self.assertEqual(external.read_bytes(), attacker)
+            self.assertEqual(swap_blocked, [True])
+            self.assertEqual(list(managed.parent.glob(".vks.*.tmp")), [])
+
     def test_managed_file_link_is_rejected_before_network_or_replacement(self) -> None:
         release = b"new cli"
         downloader = FakeDownloader(make_manifest("1.1.0", release), release)
