@@ -130,7 +130,7 @@ class VksDiscoveryTests(unittest.TestCase):
                 patch.object(vks, "__file__", str(module_directory / "vks.py")),
                 patch.object(vks.shutil, "which", return_value=None),
             ):
-                self.assertEqual(vks.find_vks(), str(legacy))
+                self.assertTrue(Path(vks.find_vks()).samefile(legacy))
 
 
 class ManagedCliStartupPolicyTests(unittest.TestCase):
@@ -281,8 +281,8 @@ class ManagedCliStartupPolicyTests(unittest.TestCase):
                 platform_name="nt",
             )
 
-        self.assertEqual(result.state, updater.UpdateState.SKIPPED)
-        self.assertEqual(result.executable, external.resolve())
+            self.assertEqual(result.state, updater.UpdateState.SKIPPED)
+            self.assertTrue(result.executable.samefile(external))
         production.assert_not_called()
         probe.assert_not_called()
 
